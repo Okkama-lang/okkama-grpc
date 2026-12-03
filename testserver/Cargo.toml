@@ -1,0 +1,33 @@
+[package]
+name = "okkama-grpc-testserver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Independent local gRPC test server for okkama-grpc (tonic), generated from tests/proto/echo.proto"
+
+[[bin]]
+name = "okkama-grpc-testserver"
+path = "src/main.rs"
+
+[lib]
+name = "grpc_testserver"
+path = "src/lib.rs"
+
+[dependencies]
+tonic = { version = "=0.14.9", default-features = false, features = ["server", "router", "codegen", "tls-ring"] }
+tonic-prost = "=0.14.9"
+prost = "0.14"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+bytes = "1"
+tonic-types = "=0.14.9"
+
+[build-dependencies]
+tonic-prost-build = "=0.14.9"
+protox = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]

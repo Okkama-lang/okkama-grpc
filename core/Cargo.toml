@@ -1,0 +1,28 @@
+[package]
+name = "okkama-grpc-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "gRPC client adapter of okkama-grpc over tonic: channels, unary calls, bounded server streams, statuses; no Okkama SDK dependency"
+
+[lib]
+name = "grpc_core"
+
+[dependencies]
+tonic = { version = "=0.14.9", default-features = false, features = ["channel", "tls-ring", "tls-native-roots"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync"] }
+bytes = "1"
+http = "1"
+
+[dev-dependencies]
+# The independent test server (generated from tests/proto/echo.proto), started
+# in-process by the live tests; prost encodes their request messages.
+okkama-grpc-testserver = { path = "../testserver" }
+prost = "0.14"
+tonic-types = "=0.14.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]

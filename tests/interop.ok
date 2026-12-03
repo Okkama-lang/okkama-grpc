@@ -1,0 +1,120 @@
+module grpc/interop;
+
+// Interoperability with grpcbin (scripts/grpcbin-up.sh), a grpc-go server:
+// an implementation independent of tonic, with its own protobuf encoder.
+//
+//     okkama run -t --ext path/to/libokkama_grpc.dylib tests/interop.ok
+//
+// GRPCBIN_PLAIN (127.0.0.1:59000) and GRPCBIN_TLS (127.0.0.1:59001) say
+// where it is. Message layouts follow grpcbin's grpcbin.proto: DummyMessage
+// has f_string 1, f_strings 2, f_int32 3, f_int32s 4, f_sub 7, f_bool 9,
+// f_int64 11, f_bytes 13; SpecificErrorRequest has code 1 and reason 2.
+
+import "../src/grpc" take GrpcTarget, GrpcCall, GrpcCode, GrpcError, GrpcOutcome, GrpcTls,
+    GrpcChannel;
+import "../src/proto" take ProtoWriter, ProtoMessage;
+import "os/environment" take Environment;
+import "async/atomic" take Atomic;
+
+hidden const SERVICE = "/grpcbin.GRPCBin/";
+
+hidden object Bin {
+    has plain, tls is string;
+
+    Bin() {
+        let env = Environment();
+        plain = env.maybe("GRPCBIN_PLAIN").text() else "127.0.0.1:59000";
+        tls = env.maybe("GRPCBIN_TLS").text() else "127.0.0.1:59001";
+    }
+
+    async channel() is GrpcChannel {
+        await GrpcTarget("http://" + plain).channel();
+    }
+
+    secure() is GrpcTarget {
+        GrpcTarget("https://" + tls, GrpcTls());
+    }
+}
+
+async test "grpc-go answers a unary call with every field read back" {
+    let channel = await Bin().channel();
+    let request = ProtoWriter()
+        .string(1, "Okkama")
+        .string(2, "a")
+        .string(2, "b")
+        .int(3, -42)
+        .ints(4, [1, 2, 3])
+        .message(7, ProtoWriter().string(1, "sub"))
+        .bool(9, true)
+        .int(11, -9000000000)
+        .bytes(13, [byte(0), byte(255)]);
+    let reply = ProtoMessage(await channel.call(GrpcCall(SERVICE + "DummyUnary", request)));
+    test.is(reply.string(1), "Okkama");
+    test.is(reply.strings(2), ["a", "b"]);
+    test.is(reply.int(3), -42);
+    test.is(reply.ints(4), [1, 2, 3]);
+    test.is((reply.message(7) else panic "no sub").string(1), "sub");
+    test.ok(reply.bool(9));
+    test.is(reply.int(11), -9000000000);
+    test.is(reply.bytes(13), [byte(0), byte(255)]);
+}
+
+async test "grpc-go streams ten messages, then OK" {
+    let channel = await Bin().channel();
+    let stream = await channel.stream(
+        GrpcCall(SERVICE + "DummyServerStream", ProtoWriter().string(1, "tick"))
+    );
+    let count = Atomic(0);
+    for await stream -> item {
+        test.is(ProtoMessage(item).string(1), "tick");
+        count.replace(count.value() + 1);
+    }
+    test.is(count.value(), 10);
+    test.ok((stream.status() else panic "no status").ok());
+}
+
+async test "grpc-go statuses become typed errors" {
+    let channel = await Bin().channel();
+    let codes = [3, 5, 7, 14].map() -> number {
+        let reply = await channel.unary(
+            GrpcCall(SERVICE + "SpecificError", ProtoWriter().int(1, number).string(2, "because"))
+        );
+        test.is(reply.status().message(), "because");
+        test.is(reply.status().outcome(), GrpcOutcome.answered);
+        reply.status().code();
+    };
+    test.is(codes, [
+        GrpcCode.invalid_argument,
+        GrpcCode.not_found,
+        GrpcCode.permission_denied,
+        GrpcCode.unavailable
+    ]);
+    let missing = await channel.unary(GrpcCall(SERVICE + "Missing", ProtoWriter()));
+    test.is(missing.status().code(), GrpcCode.unimplemented);
+}
+
+async test "grpc-go sees request metadata" {
+    let channel = await Bin().channel();
+    let reply = ProtoMessage(
+        await channel.call(
+            GrpcCall(SERVICE + "HeadersUnary", ProtoWriter()).headed("x-okkama", "yes")
+        )
+    );
+    let entries = reply.messages(1);
+    let found = entries.find() -> entry {
+        entry.string(1) == "x-okkama";
+    } else panic "x-okkama not seen";
+    test.is((found.message(2) else panic "no values").strings(1), ["yes"]);
+}
+
+async test "a self-signed grpc-go certificate is refused" {
+    let channel = await Bin().secure().channel();
+    let outcome = try {
+        await channel.call(GrpcCall(SERVICE + "Empty", ProtoWriter()));
+        "answered";
+    }
+    catch GrpcError.status(code, _, outcome) {
+        if code == GrpcCode.unavailable && outcome == GrpcOutcome.not_sent: "refused" else: "other";
+    };
+    test.is(outcome, "refused");
+}

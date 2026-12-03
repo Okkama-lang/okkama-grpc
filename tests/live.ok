@@ -1,0 +1,596 @@
+module grpc/live;
+
+// End-to-end checks of the package against the independent test server
+// (scripts/testserver-up.sh, or CI), through the released toolchain and the
+// native library:
+//
+//     okkama run -t --ext path/to/libokkama_grpc.dylib tests/live.ok
+//
+// Settings: GRPC_TEST_PLAIN (127.0.0.1:50061), GRPC_TEST_TLS
+// (localhost:50062), GRPC_TEST_MTLS (localhost:50063) and GRPC_TEST_CERTS
+// (.test/certs, from scripts/test-certs.sh). The server keeps counters per
+// tag; every test uses tags unique to this run.
+
+import "../src/grpc" take GrpcTarget, GrpcChannel, GrpcCall, GrpcError, GrpcCode, GrpcOutcome,
+    GrpcOptions, GrpcTls, GrpcStream;
+import "../src/proto" take ProtoWriter, ProtoMessage;
+import "../src/native" as wire;
+import "crypto/secret" take SecretBytes;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+
+hidden const ECHO = "/okkama.grpc.test.v1.Echo/";
+
+// The test server and a name unique to this run.
+hidden object Lab {
+    has plain, tls, mtls, certs, run is string;
+
+    Lab() {
+        let env = Environment();
+        plain = env.maybe("GRPC_TEST_PLAIN").text() else "127.0.0.1:50061";
+        tls = env.maybe("GRPC_TEST_TLS").text() else "localhost:50062";
+        mtls = env.maybe("GRPC_TEST_MTLS").text() else "localhost:50063";
+        certs = env.maybe("GRPC_TEST_CERTS").text() else ".test/certs";
+        run = SystemClock().instant().unix_duration().nanoseconds().string();
+    }
+
+    async channel() is GrpcChannel {
+        await GrpcTarget("http://" + plain).channel();
+    }
+
+    async tuned(options is GrpcOptions) is GrpcChannel {
+        await GrpcTarget("http://" + plain).tuned(options).channel();
+    }
+
+    async secure(authority is string) is GrpcChannel {
+        await GrpcTarget("https://" + tls, GrpcTls(certs + "/" + authority)).channel();
+    }
+
+    async mutual(identified is bool) is GrpcChannel {
+        let settings = if identified: GrpcTls(
+            certs + "/ca.pem",
+            certs + "/client.pem",
+            certs + "/client-key.pem"
+        ) else: GrpcTls(certs + "/ca.pem");
+        await GrpcTarget("https://" + mtls, settings).channel();
+    }
+
+    tag(prefix is string) is string {
+        prefix + "." + run;
+    }
+
+    call(method is string, message is ProtoWriter) is GrpcCall {
+        GrpcCall(ECHO + method, message);
+    }
+
+    // The server's counters for tag.
+    async stats(channel is GrpcChannel, tag is string) is ProtoMessage {
+        ProtoMessage(await channel.call(self.call("Stats", ProtoWriter().string(1, tag))));
+    }
+
+    // Waits up to 5 s until the server's counter field for tag is wanted.
+    async until(channel is GrpcChannel, tag is string, field is int, wanted is int) is bool {
+        let clock = SystemClock();
+        let start = clock.monotonic_instant();
+        loop {
+            let now = (await self.stats(channel, tag)).int(field);
+            last true if now == wanted;
+            last false if clock.monotonic_instant().minus(start) > Duration(seconds: 5.rat());
+            await clock.wait(Duration(seconds: rat(1, 50)));
+        }
+    }
+
+    // Waits up to 5 s until no call or stream task is left in the process.
+    async idle() is bool {
+        let clock = SystemClock();
+        let start = clock.monotonic_instant();
+        loop {
+            last true if wire.workers() == 0;
+            last false if clock.monotonic_instant().minus(start) > Duration(seconds: 5.rat());
+            await clock.wait(Duration(seconds: rat(1, 50)));
+        }
+    }
+}
+
+// Reads a stream to its end.
+hidden object Drain {
+    has stream is GrpcStream;
+
+    Drain(:stream);
+
+    async indexes() is @int {
+        let found is @int = [];
+        let all = Atomic(found);
+        for await stream -> tick {
+            all.replace(all.value() + [ProtoMessage(tick).int(1)]);
+        }
+        all.value();
+    }
+}
+
+// Counts 20 ms ticks until stopped: proof that the scheduler keeps running.
+hidden object Ticker {
+    has count is Atomic<int>;
+    has stop is Atomic<bool>;
+
+    Ticker(:count, :stop);
+
+    async run() is int {
+        let clock = SystemClock();
+        loop {
+            last if stop.value();
+            await clock.wait(Duration(seconds: rat(1, 50)));
+            count.replace(count.value() + 1);
+        }
+        count.value();
+    }
+}
+
+// One unary call of Say.
+hidden object Caller {
+    has channel is GrpcChannel;
+    has number is int;
+
+    Caller(:channel, :number);
+
+    async text() is string {
+        let reply = await channel.call(
+            GrpcCall(ECHO + "Say", ProtoWriter().string(1, number.string()))
+        );
+        ProtoMessage(reply).string(1);
+    }
+}
+
+// One Sleep call of 300 ms.
+hidden object Sleeper {
+    has channel is GrpcChannel;
+
+    Sleeper(:channel);
+
+    async slept() is string {
+        ProtoMessage(await channel.call(GrpcCall(ECHO + "Sleep", ProtoWriter().int(1, 300))))
+            .string(1);
+    }
+}
+
+// One stream of count ticks, read to the end.
+hidden object Reader {
+    has channel is GrpcChannel;
+    has count is int;
+
+    Reader(:channel, :count);
+
+    async size() is int {
+        let stream = await channel.stream(
+            GrpcCall(ECHO + "Count", ProtoWriter().int(1, count).int(2, 100))
+        );
+        (await Drain(stream: stream).indexes()).size();
+    }
+}
+
+async test "a unary call round-trips every field type, metadata and its deadline" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let inner = ProtoWriter().string(1, "in").sints(2, [-1, 2, -300]);
+    let request = ProtoWriter()
+        .string(1, "Okkama \u{e9}")
+        .int(2, -5)
+        .sint(3, -300)
+        .bytes(4, [byte(0), byte(255)])
+        .double(5, 2.5)
+        .bool(6, true)
+        .string(7, "a")
+        .string(7, "b")
+        .ints(8, [1, -2, 9223372036854775807])
+        .message(9, inner)
+        .fixed64(10, 18446744073709551615)
+        .float32(11, 0.25)
+        .int(12, 18446744073709551615)
+        .message(13, ProtoWriter().string(1, "x"))
+        .message(13, ProtoWriter().string(1, "y"));
+    let reply = await channel.unary(
+        lab.call("Say", request)
+            .headed("x-trace", "t-1")
+            .headed("x-raw-bin", [byte(0), byte(1), byte(255)])
+            .concealed("authorization", SecretBytes("Bearer test-token"))
+            .limited(Duration(seconds: 3.rat()))
+    );
+    test.ok(reply.ok());
+    let answer = ProtoMessage(reply.message());
+    test.is(answer.string(1), "hello, Okkama \u{e9}");
+    let echo = answer.message(2) else panic "no echo";
+    test.is(echo.int(2), -5);
+    test.is(echo.sint(3), -300);
+    test.is(echo.bytes(4), [byte(0), byte(255)]);
+    test.is(echo.double(5), 2.5);
+    test.ok(echo.bool(6));
+    test.is(echo.strings(7), ["a", "b"]);
+    test.is(echo.ints(8), [1, -2, 9223372036854775807]);
+    test.is((echo.message(9) else panic "no inner").sints(2), [-1, 2, -300]);
+    test.is(echo.fixed64(10), 18446744073709551615);
+    test.is(echo.float32(11), 0.25);
+    test.is(echo.uint(12), 18446744073709551615);
+    test.is(
+        echo.messages(13).map() -> item {
+            item.string(1);
+        },
+        ["x", "y"]
+    );
+    let seen = answer.messages(3).map() -> header {
+        header.string(1);
+    };
+    test.ok(seen.contains("x-trace"));
+    test.ok(seen.contains("x-raw-bin"));
+    test.ok(seen.contains("authorization"));
+    let raw = answer.messages(3).find() -> header {
+        header.string(1) == "x-raw-bin";
+    } else panic "no x-raw-bin";
+    test.is(raw.bytes(2), [byte(0), byte(1), byte(255)]);
+    let timeout = answer.int(4);
+    test.ok(timeout >= 2000 && timeout <= 3000);
+    test.is(reply.metadata().text("x-served-by"), Maybe.some("okkama-grpc-testserver"));
+    test.is(reply.metadata().bytes("x-raw-bin"), Maybe.some([byte(0), byte(159), byte(255)]));
+    test.is(reply.metadata().bytes("content-type"), Maybe<@byte>.none);
+}
+
+async test "a status is a typed error with its details and metadata" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let failing = lab.call("Fail", ProtoWriter().int(1, 8).string(2, "slow down").bool(3, true));
+    let thrown = try {
+        await channel.call(failing);
+        "answered";
+    }
+    catch GrpcError.status(code, message, outcome) {
+        if code == GrpcCode.resource_exhausted
+            && message == "slow down"
+            && outcome == GrpcOutcome.answered: "typed" else: message;
+    };
+    test.is(thrown, "typed");
+    let reply = await channel.unary(failing);
+    let status = reply.status();
+    test.ok(!reply.ok());
+    test.is(status.code(), GrpcCode.resource_exhausted);
+    test.is(status.metadata().text("x-failure-id"), Maybe.some("42"));
+    test.is(
+        status.metadata().bytes("x-trace-bin"),
+        Maybe.some([byte(1), byte(2), byte(3), byte(250)])
+    );
+    let kinds = status.detail_items().map() -> item {
+        item.kind();
+    };
+    test.is(
+        kinds,
+        ["type.googleapis.com/google.rpc.RetryInfo", "type.googleapis.com/google.rpc.ErrorInfo"]
+    );
+    let info = status.detail_items()[1].message();
+    test.is(info.string(1), "QUOTA");
+    test.is(info.string(2), "okkama.test");
+    let delay = status.detail_items()[0].message().message(1) else panic "no retry delay";
+    test.is(delay.int(1), 1);
+    test.is(delay.int(2), 500000000);
+    test.throws(GrpcError) {
+        reply.message();
+    };
+    let missing = await channel.unary(GrpcCall(ECHO + "Nope", ProtoWriter()));
+    test.is(missing.status().code(), GrpcCode.unimplemented);
+    let codes = [1, 3, 5, 7, 16].map() -> number {
+        let code_reply = await channel.unary(
+            lab.call("Fail", ProtoWriter().int(1, number).string(2, "x"))
+        );
+        code_reply.status().code();
+    };
+    test.is(codes, [
+        GrpcCode.cancelled,
+        GrpcCode.invalid_argument,
+        GrpcCode.not_found,
+        GrpcCode.permission_denied,
+        GrpcCode.unauthenticated
+    ]);
+}
+
+async test "a deadline ends the call, reaches the server, and is not retried" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let tag = lab.tag("deadline");
+    let clock = SystemClock();
+    let before = clock.monotonic_instant();
+    let outcome = try {
+        await channel.call(
+            lab.call("Sleep", ProtoWriter().int(1, 3000).string(2, tag))
+                .limited(Duration(seconds: 1 / 5))
+        );
+        "answered";
+    }
+    catch GrpcError.status(code, _, outcome) {
+        if code == GrpcCode.deadline_exceeded
+            && outcome == GrpcOutcome.unknown: "deadline" else: "other";
+    };
+    test.is(outcome, "deadline");
+    test.ok(clock.monotonic_instant().minus(before) < Duration(seconds: 3 / 2));
+    test.is((await lab.stats(channel, tag)).int(5), 1);
+}
+
+async test "Within cancels a unary call on the server, and the channel goes on" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let tag = lab.tag("within");
+    let clock = SystemClock();
+    let before = clock.monotonic_instant();
+    let outcome = try {
+        await Within(
+            origin: channel.call(lab.call("Sleep", ProtoWriter().int(1, 10000).string(2, tag))),
+            limit: Duration(seconds: 1 / 5),
+            clock: clock
+        ).outcome();
+        "answered";
+    }
+    catch failure is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    test.ok(clock.monotonic_instant().minus(before) < Duration(seconds: 1.rat()));
+    test.ok(await lab.until(channel, tag, 1, 1));
+    test.ok(await lab.idle());
+    let again = await channel.call(lab.call("Say", ProtoWriter().string(1, "again")));
+    test.is(ProtoMessage(again).string(1), "hello, again");
+}
+
+async test "a server stream delivers every message in order, then its status" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let tag = lab.tag("all");
+    let stream = await channel.stream(
+        lab.call("Count", ProtoWriter().int(1, 200).int(2, 10).string(6, tag))
+    );
+    test.is(stream.headers().text("x-served-by"), Maybe.some("okkama-grpc-testserver"));
+    test.is(await Drain(stream: stream).indexes(), (0..200).map() -> n {
+        n;
+    });
+    test.ok((stream.status() else panic "no status").ok());
+    test.is(await stream.next(), Maybe<@byte>.none);
+    test.ok(await lab.until(channel, tag, 4, 1));
+
+    let failing = await channel.stream(
+        lab.call("Count", ProtoWriter().int(1, 3).int(4, 9).string(5, "stop"))
+    );
+    let read = Atomic(0);
+    let ending = try {
+        for await failing -> _tick {
+            read.replace(read.value() + 1);
+        }
+        "ok";
+    }
+    catch GrpcError.status(code, message, _) {
+        if code == GrpcCode.failed_precondition: message else: "other";
+    };
+    test.is(ending, "stop");
+    test.is(read.value(), 3);
+    test.is((failing.status() else panic "no status").code(), GrpcCode.failed_precondition);
+
+    let refused = await channel.stream(lab.call("Count", ProtoWriter().int(1, 1).int(2, -1)));
+    test.is(refused.headers().size(), 0);
+    let thrown = test.throws(GrpcError) {
+        await refused.next();
+    };
+    test.is(
+        thrown,
+        GrpcError.status(
+            GrpcCode.invalid_argument,
+            "count and size must be 0..; size at most 8 MiB",
+            GrpcOutcome.answered
+        )
+    );
+}
+
+async test "a slow reader holds the server back; cancel ends it on the server" {
+    let lab = Lab();
+    let channel = await lab.tuned(GrpcOptions(stream_buffer: 4, stream_window: 65535));
+    let tag = lab.tag("slow");
+    let stream = await channel.stream(
+        lab.call("Count", ProtoWriter().int(1, 100000).int(2, 1024).string(6, tag))
+    );
+    for 0..3 -> n {
+        await stream.next();
+    }
+    let clock = SystemClock();
+    await clock.wait(Duration(seconds: 3 / 10));
+    let plateau = (await lab.stats(channel, tag)).int(3);
+    await clock.wait(Duration(seconds: 1 / 2));
+    let later = (await lab.stats(channel, tag)).int(3);
+    test.is(later, plateau);
+    test.ok(later < 200);
+    test.ok(stream.buffered() <= 4);
+    stream.cancel();
+    let after = try {
+        await stream.next();
+        "more";
+    }
+    catch GrpcError.status(code, _, outcome) {
+        if code == GrpcCode.cancelled && outcome == GrpcOutcome.unknown: "cancelled" else: "other";
+    };
+    test.is(after, "cancelled");
+    test.ok(await lab.until(channel, tag, 1, 1));
+    test.ok(await lab.until(channel, tag, 2, 0));
+    test.ok(await lab.idle());
+    let again = await channel.call(lab.call("Say", ProtoWriter().string(1, "next")));
+    test.is(ProtoMessage(again).string(1), "hello, next");
+}
+
+async test "a stream that goes out of scope is cancelled on the server" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let tag = lab.tag("scope");
+    {
+        let stream = await channel.stream(
+            lab.call("Count", ProtoWriter().int(1, 1000).int(3, 20).string(6, tag))
+        );
+        await stream.next();
+    }
+    test.ok(await lab.until(channel, tag, 1, 1));
+    test.ok(await lab.idle());
+}
+
+async test "Within ends a waiting next, and the next call loses nothing" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let stream = await channel.stream(lab.call("Count", ProtoWriter().int(1, 2).int(3, 600)));
+    let first = await stream.next() else panic "ended";
+    test.is(ProtoMessage(first).int(1), 0);
+    let stop = Atomic(false);
+    let ticks = spawn Ticker(count: Atomic(0), stop: stop).run();
+    let clock = SystemClock();
+    let before = clock.monotonic_instant();
+    let outcome = try {
+        await Within(origin: stream.next(), limit: Duration(seconds: 1 / 10), clock: clock)
+            .outcome();
+        "a message";
+    }
+    catch failure is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    test.ok(clock.monotonic_instant().minus(before) < Duration(seconds: 1 / 2));
+    let second = await stream.next() else panic "ended early";
+    test.is(ProtoMessage(second).int(1), 1);
+    test.is(await stream.next(), Maybe<@byte>.none);
+    stop.replace(true);
+    test.ok(await ticks >= 3);
+}
+
+async test "a stream deadline ends it on both sides" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let tag = lab.tag("stream-deadline");
+    let stream = await channel.stream(
+        lab.call("Count", ProtoWriter().int(1, 1000).int(3, 20).string(6, tag))
+            .limited(Duration(seconds: 3 / 10))
+    );
+    let read = Atomic(0);
+    let ending = try {
+        for await stream -> _tick {
+            read.replace(read.value() + 1);
+        }
+        "ok";
+    }
+    catch GrpcError.status(code, _, outcome) {
+        if code == GrpcCode.deadline_exceeded
+            && outcome == GrpcOutcome.unknown: "deadline" else: "other";
+    };
+    test.is(ending, "deadline");
+    test.ok(read.value() > 0 && read.value() < 100);
+    test.ok(await lab.until(channel, tag, 2, 0));
+}
+
+async test "an unreachable server: unavailable, not sent" {
+    let channel = await GrpcTarget("http://127.0.0.1:1").channel();
+    let outcome = try {
+        await channel.call(GrpcCall(ECHO + "Say", ProtoWriter()));
+        "answered";
+    }
+    catch GrpcError.status(code, _, outcome) {
+        if code == GrpcCode.unavailable
+            && outcome == GrpcOutcome.not_sent: "not sent" else: "other";
+    };
+    test.is(outcome, "not sent");
+    let stream = await channel.stream(GrpcCall(ECHO + "Count", ProtoWriter()));
+    test.throws(GrpcError) {
+        await stream.next();
+    };
+    test.is((stream.status() else panic "no status").outcome(), GrpcOutcome.not_sent);
+}
+
+async test "TLS verifies the server, mutual TLS the client" {
+    let lab = Lab();
+    let hello = lab.call("Say", ProtoWriter().string(1, "tls"));
+    let trusted = await lab.secure("ca.pem");
+    let answer = ProtoMessage(await trusted.call(hello));
+    test.is(answer.string(1), "hello, tls");
+    test.is(answer.string(5), "");
+
+    let untrusted = await lab.secure("other-ca.pem");
+    let refused = try {
+        await untrusted.call(hello);
+        "answered";
+    }
+    catch GrpcError.status(code, message, outcome) {
+        if code == GrpcCode.unavailable
+            && outcome == GrpcOutcome.not_sent
+            && message.lower().contains("certificate"): "unverified" else: message;
+    };
+    test.is(refused, "unverified");
+
+    let mutual = await lab.mutual(true);
+    test.is(ProtoMessage(await mutual.call(hello)).string(5), "verified");
+    let anonymous = await lab.mutual(false);
+    test.throws(GrpcError) {
+        await anonymous.call(hello);
+    };
+}
+
+async test "many tasks share one channel while the scheduler keeps running" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let stop = Atomic(false);
+    let ticks = spawn Ticker(count: Atomic(0), stop: stop).run();
+    let calls = (0..16).map() -> number {
+        spawn Caller(channel: channel, number: number).text();
+    };
+    let streams = (0..4).map() -> number {
+        spawn Reader(channel: channel, count: 300).size();
+    };
+    let slow = spawn Sleeper(channel: channel).slept();
+    let texts = calls.map() -> call {
+        await call;
+    };
+    test.is(texts, (0..16).map() -> number {
+        "hello, " + number.string();
+    });
+    test.is(
+        streams.map() -> reader {
+            await reader;
+        },
+        [300, 300, 300, 300]
+    );
+    test.is(await slow, "slept");
+    stop.replace(true);
+    test.ok(await ticks >= 5);
+    test.ok(await lab.idle());
+}
+
+async test "bad calls are refused before sending; a closed channel refuses calls" {
+    let lab = Lab();
+    let channel = await lab.channel();
+    let bad_name = try {
+        await channel.call(lab.call("Say", ProtoWriter()).headed("Upper", "x"));
+        "sent";
+    }
+    catch GrpcError.invalid_options(_) {
+        "refused";
+    };
+    test.is(bad_name, "refused");
+    let reserved = try {
+        await channel.call(lab.call("Say", ProtoWriter()).headed("grpc-timeout", "1S"));
+        "sent";
+    }
+    catch GrpcError.invalid_options(_) {
+        "refused";
+    };
+    test.is(reserved, "refused");
+    test.throws(GrpcError) {
+        await channel.call(GrpcCall("/no-service", ProtoWriter()));
+    };
+    channel.close();
+    test.ok(channel.closed());
+    let closed = try {
+        await channel.call(lab.call("Say", ProtoWriter()));
+        "sent";
+    }
+    catch failure is GrpcError {
+        if failure == GrpcError.closed: "closed" else: failure.text();
+    };
+    test.is(closed, "closed");
+}

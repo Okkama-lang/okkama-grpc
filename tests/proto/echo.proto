@@ -1,0 +1,109 @@
+// The one service the package is tested against. Pinned: the test server
+// (testserver/) is generated from this file, and the Okkama tests encode and
+// decode its messages by hand with the package's protobuf codec
+// (src/proto.ok). Changing a field number or type breaks both on purpose.
+syntax = "proto3";
+
+package okkama.grpc.test.v1;
+
+service Echo {
+  // Answers with the request as the server decoded it, the request metadata
+  // it received and the deadline it saw (grpc-timeout).
+  rpc Say(SayRequest) returns (SayReply);
+
+  // Fails with the requested status: code, message and google.rpc.Status
+  // details, plus a trailer.
+  rpc Fail(FailRequest) returns (SayReply);
+
+  // Answers after delay_ms. If the client goes away first (RST_STREAM), the
+  // server counts a cancellation under tag.
+  rpc Sleep(SleepRequest) returns (SayReply);
+
+  // Streams count ticks of size payload bytes, one every interval_ms, then
+  // ends with final_code. Counts produced, completed and cancelled streams
+  // under tag.
+  rpc Count(CountRequest) returns (stream Tick);
+
+  // The counters recorded under tag.
+  rpc Stats(StatsRequest) returns (StatsReply);
+}
+
+message Inner {
+  string name = 1;
+  repeated sint32 deltas = 2;
+}
+
+message SayRequest {
+  string text = 1;
+  int64 number = 2;
+  sint64 signed = 3;
+  bytes blob = 4;
+  double ratio = 5;
+  bool flag = 6;
+  repeated string tags = 7;
+  repeated int64 values = 8;
+  Inner inner = 9;
+  fixed64 stamp = 10;
+  float small = 11;
+  uint64 big = 12;
+  repeated Inner items = 13;
+}
+
+message Header {
+  string name = 1;
+  bytes value = 2;
+}
+
+message SayReply {
+  string text = 1;
+  SayRequest echo = 2;
+  repeated Header metadata = 3;
+  // The deadline the server saw in grpc-timeout, in milliseconds; -1 for none.
+  int64 timeout_ms = 4;
+  // The common name of the client certificate, when mutual TLS was used.
+  string client = 5;
+}
+
+message FailRequest {
+  // A gRPC status code, 1..16.
+  int32 code = 1;
+  string message = 2;
+  // Adds a google.rpc.ErrorInfo and a google.rpc.RetryInfo to the details.
+  bool details = 3;
+}
+
+message SleepRequest {
+  int64 delay_ms = 1;
+  string tag = 2;
+}
+
+message CountRequest {
+  int64 count = 1;
+  int64 size = 2;
+  int64 interval_ms = 3;
+  int32 final_code = 4;
+  string final_message = 5;
+  string tag = 6;
+}
+
+message Tick {
+  int64 index = 1;
+  bytes payload = 2;
+}
+
+message StatsRequest {
+  string tag = 1;
+}
+
+message StatsReply {
+  // Calls under tag that ended because the client went away.
+  int64 cancelled = 1;
+  // Streams under tag still running.
+  int64 active = 2;
+  // Ticks under tag the server produced (handed to the transport).
+  int64 produced = 3;
+  // Streams under tag that ran to the end.
+  int64 completed = 4;
+  // Calls under tag that saw a grpc-timeout.
+  int64 deadlines = 5;
+}

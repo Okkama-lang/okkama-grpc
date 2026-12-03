@@ -1,0 +1,821 @@
+module grpc/proto;
+
+// The Protocol Buffers binary wire format, written and read field by field.
+// gRPC messages cross to the native side as bytes; this module turns them
+// into fields and back, without a code generator: you name each field by
+// its number and say how it is encoded, as the .proto file declares it.
+//
+//     let request = ProtoWriter().string(1, "Ada").int(2, 36).encoded();
+//     let reply = ProtoMessage(bytes);
+//     let name = reply.string(1);
+//     let tags = reply.strings(7);
+//
+// Mapping from .proto types:
+//
+// | .proto | write | read |
+// |---|---|---|
+// | int32, int64, uint32, uint64, enum | `int` | `int` (int32/int64/enum), `uint` (uint32/uint64) |
+// | sint32, sint64 | `sint` | `sint` |
+// | bool | `bool` | `bool` |
+// | fixed32, sfixed32 | `fixed32`, `sfixed32` | `fixed32`, `sfixed32` |
+// | fixed64, sfixed64 | `fixed64`, `sfixed64` | `fixed64`, `sfixed64` |
+// | double, float | `double`, `float32` | `double`, `float32` |
+// | string, bytes | `string`, `bytes` | `string`, `bytes` |
+// | a message | `message` | `message` |
+// | repeated scalars | `ints`, `sints`, `doubles` (packed), or one call per element | `ints`, `uints`, `sints`, `doubles`, `bools` (packed or not) |
+// | repeated string, bytes, messages | one call per element | `strings`, `all_bytes`, `messages` |
+//
+// Reading follows the protobuf rules: an absent scalar reads as its default
+// (0, false, "", []), the last occurrence of a scalar wins, occurrences of a
+// message field merge, and packed and unpacked repeated encodings are both
+// accepted. Fields this code does not ask for are skipped. A field read with
+// a wire type other than the one it has is ProtoError.wrong_type. Maps are
+// repeated messages with key 1 and value 2. Groups (deprecated) are refused.
+
+import "cell" take Cell;
+import "encoding/binary" take Binary, FloatBytes, FloatWidth, IntegerBytes, Signedness;
+import "encoding/utf" take ByteOrder, Utf8Decoded, Utf8Encoded;
+
+hidden const TWO_32 = 4294967296;
+
+hidden const TWO_63 = 9223372036854775808;
+
+hidden const TWO_64 = 18446744073709551616;
+
+hidden const MAX_FIELD = 536870911;
+
+// Why bytes are not a message, or a field is not what it was read as.
+//
+// - `truncated`: the input ends inside a field, at byte offset at.
+// - `malformed`: an impossible encoding at offset at (a varint over 10
+//   bytes, an unknown wire type, a group, field number 0).
+// - `wrong_type`: field has another wire type than the reader asked for,
+//   or a string field is not UTF-8.
+// - `out_of_range`: a value given to a writer does not fit its encoding.
+enum ProtoError is Error = (
+    truncated(at is int),
+    malformed(at is int, reason is string),
+    wrong_type(field is int, reason is string),
+    out_of_range(field is int, reason is string)
+);
+
+// One field occurrence: number, wire type, the varint or fixed value, and
+// the payload of a length-delimited field.
+hidden object ProtoField {
+    has number, wire, value is int;
+    has payload is @byte;
+
+    ProtoField(:number, :wire, :value, :payload);
+
+    number() is int {
+        number;
+    }
+
+    wire() is int {
+        wire;
+    }
+
+    value() is int {
+        value;
+    }
+
+    payload() is @byte {
+        payload;
+    }
+}
+
+// A varint read at an offset, and where the next byte is.
+hidden object ProtoVarint {
+    has value, after is int;
+
+    ProtoVarint(:value, :after);
+
+    value() is int {
+        value;
+    }
+
+    after() is int {
+        after;
+    }
+}
+
+// Reads a whole message into its field occurrences.
+hidden object ProtoScan {
+    has bytes is @byte;
+
+    ProtoScan(:bytes);
+
+    fields() is @ProtoField {
+        let at = Cell(0);
+        let found is @ProtoField = [];
+        let all = Cell(found);
+        loop {
+            last if at.value() >= bytes.size();
+            let start = at.value();
+            let key = self.varint(start);
+            let number = int(key.value() / 8);
+            let wire = key.value() % 8;
+            confirm number >= 1 && number <= MAX_FIELD
+                else throw ProtoError.malformed(start, "field number " + number.string());
+            let empty is @byte = [];
+            let field = match wire {
+                case 0 {
+                    let value = self.varint(key.after());
+                    at.replace(value.after());
+                    ProtoField(number: number, wire: 0, value: value.value(), payload: empty);
+                }
+                case 1 {
+                    let raw = self.span(key.after(), 8);
+                    at.replace(key.after() + 8);
+                    ProtoField(
+                        number: number,
+                        wire: 1,
+                        value: ProtoLittle(bytes: raw).value(),
+                        payload: raw
+                    );
+                }
+                case 2 {
+                    let length = self.varint(key.after());
+                    confirm length.value() <= bytes.size()
+                        else throw ProtoError.truncated(length.after());
+                    let payload = self.span(length.after(), length.value());
+                    at.replace(length.after() + length.value());
+                    ProtoField(number: number, wire: 2, value: length.value(), payload: payload);
+                }
+                case 5 {
+                    let raw = self.span(key.after(), 4);
+                    at.replace(key.after() + 4);
+                    ProtoField(
+                        number: number,
+                        wire: 5,
+                        value: ProtoLittle(bytes: raw).value(),
+                        payload: raw
+                    );
+                }
+                case 3, 4: throw ProtoError.malformed(start, "groups are not supported");
+                case _: throw ProtoError.malformed(start, "wire type " + wire.string());
+            };
+            all.replace(all.value() + [field]);
+        }
+        all.value();
+    }
+
+    // The varint at offset at.
+    varint(at is int) is ProtoVarint {
+        let value = Cell(0);
+        let scale = Cell(1);
+        let cursor = Cell(at);
+        loop {
+            confirm cursor.value() < bytes.size() else throw ProtoError.truncated(cursor.value());
+            confirm cursor.value() - at < 10
+                else throw ProtoError.malformed(at, "a varint over 10 bytes");
+            let item = bytes[cursor.value()].int();
+            value.replace(value.value() + (item % 128) * scale.value());
+            scale.replace(scale.value() * 128);
+            cursor.replace(cursor.value() + 1);
+            last if item < 128;
+        }
+        confirm value.value() < TWO_64 else throw ProtoError.malformed(at, "a varint over 64 bits");
+        ProtoVarint(value: value.value(), after: cursor.value());
+    }
+
+    hidden span(at is int, size is int) is @byte {
+        confirm at + size <= bytes.size() else throw ProtoError.truncated(bytes.size());
+        bytes.slice(at, at + size);
+    }
+}
+
+// Little-endian bytes as an unsigned integer.
+hidden object ProtoLittle {
+    has bytes is @byte;
+
+    ProtoLittle(:bytes);
+
+    value() is int {
+        bytes.reversed().reduce(0) -> total, item {
+            total * 256 + item.int();
+        };
+    }
+}
+
+// A message under construction. Each action appends one field (or, for
+// packed repeated fields, one field holding all values) and returns the
+// writer with it; the original is unchanged.
+//
+// ```okkama
+// let inner = ProtoWriter().string(1, "in").sints(2, [-1, 2]);
+// let bytes = ProtoWriter().string(1, "hello").int(2, -5).message(9, inner).encoded();
+// ```
+object ProtoWriter {
+    has encoded is @byte = [];
+
+    // An empty message.
+    ProtoWriter();
+
+    // The encoded message.
+    encoded() is @byte {
+        encoded;
+    }
+
+    // int32, int64, uint32, uint64 or enum value: a varint. A negative value
+    // takes 10 bytes (64-bit two's complement), as protobuf encodes int32
+    // and int64. value must fit -2^63..2^64-1.
+    int(field is int, value is int) is ^ProtoWriter {
+        ^encoded = encoded + ProtoKey(field: field, wire: 0).bytes() + self.varint(field, value);
+    }
+
+    // sint32 or sint64 value: a zigzag varint; value must fit -2^63..2^63-1.
+    sint(field is int, value is int) is ^ProtoWriter {
+        ^encoded = encoded + ProtoKey(field: field, wire: 0).bytes() + self.zigzag(field, value);
+    }
+
+    // A bool.
+    bool(field is int, value is bool) is ^ProtoWriter {
+        ^encoded = encoded + ProtoKey(field: field, wire: 0).bytes() + [byte(if value: 1 else: 0)];
+    }
+
+    // fixed32: 4 bytes, value 0..2^32-1.
+    fixed32(field is int, value is int) is ^ProtoWriter {
+        confirm value >= 0 && value < TWO_32
+            else throw ProtoError.out_of_range(field, "fixed32 is 0..4294967295");
+        ^encoded = encoded + ProtoKey(field: field, wire: 5).bytes() + self.little(
+            value,
+            4,
+            Signedness.unsigned
+        );
+    }
+
+    // sfixed32: 4 bytes, value -2^31..2^31-1.
+    sfixed32(field is int, value is int) is ^ProtoWriter {
+        confirm value >= -2147483648 && value <= 2147483647
+            else throw ProtoError.out_of_range(field, "sfixed32 is -2147483648..2147483647");
+        ^encoded = encoded + ProtoKey(field: field, wire: 5).bytes() + self.little(
+            value,
+            4,
+            Signedness.signed
+        );
+    }
+
+    // fixed64: 8 bytes, value 0..2^64-1.
+    fixed64(field is int, value is int) is ^ProtoWriter {
+        confirm value >= 0 && value < TWO_64
+            else throw ProtoError.out_of_range(field, "fixed64 is 0..18446744073709551615");
+        ^encoded = encoded + ProtoKey(field: field, wire: 1).bytes() + self.little(
+            value,
+            8,
+            Signedness.unsigned
+        );
+    }
+
+    // sfixed64: 8 bytes, value -2^63..2^63-1.
+    sfixed64(field is int, value is int) is ^ProtoWriter {
+        confirm value >= 0 - TWO_63 && value < TWO_63
+            else throw ProtoError.out_of_range(field, "sfixed64 is -2^63..2^63-1");
+        ^encoded = encoded + ProtoKey(field: field, wire: 1).bytes() + self.little(
+            value,
+            8,
+            Signedness.signed
+        );
+    }
+
+    // A double: 8 bytes IEEE 754.
+    double(field is int, value is float) is ^ProtoWriter {
+        ^encoded = encoded + ProtoKey(field: field, wire: 1).bytes() +
+            FloatBytes(value: value, width: FloatWidth.bits64, order: ByteOrder.little).bytes();
+    }
+
+    // A float: 4 bytes IEEE 754, rounded to nearest.
+    float32(field is int, value is float) is ^ProtoWriter {
+        ^encoded = encoded + ProtoKey(field: field, wire: 5).bytes() +
+            FloatBytes(value: value, width: FloatWidth.bits32, order: ByteOrder.little).bytes();
+    }
+
+    // A string, as UTF-8.
+    string(field is int, value is string) is ^ProtoWriter {
+        ^encoded = encoded + self.delimited(field, Utf8Encoded(value).bytes());
+    }
+
+    // Bytes.
+    bytes(field is int, value is @byte) is ^ProtoWriter {
+        ^encoded = encoded + self.delimited(field, value);
+    }
+
+    // A nested message.
+    message(field is int, value is ProtoWriter) is ^ProtoWriter {
+        ^encoded = encoded + self.delimited(field, value.encoded());
+    }
+
+    // Repeated int32/int64/uint32/uint64/enum values, packed (the proto3
+    // default); nothing for an empty array.
+    ints(field is int, values is @int) is ^ProtoWriter {
+        let empty is @byte = [];
+        let packed = values.reduce(empty) -> all, value {
+            all + self.varint(field, value);
+        };
+        ^encoded = if values.size() == 0: encoded else: encoded + self.delimited(field, packed);
+    }
+
+    // Repeated sint32/sint64 values, packed; nothing for an empty array.
+    sints(field is int, values is @int) is ^ProtoWriter {
+        let empty is @byte = [];
+        let packed = values.reduce(empty) -> all, value {
+            all + self.zigzag(field, value);
+        };
+        ^encoded = if values.size() == 0: encoded else: encoded + self.delimited(field, packed);
+    }
+
+    // Repeated doubles, packed; nothing for an empty array.
+    doubles(field is int, values is @float) is ^ProtoWriter {
+        let empty is @byte = [];
+        let packed = values.reduce(empty) -> all, value {
+            all +
+                FloatBytes(value: value, width: FloatWidth.bits64, order: ByteOrder.little).bytes();
+        };
+        ^encoded = if values.size() == 0: encoded else: encoded + self.delimited(field, packed);
+    }
+
+    hidden delimited(field is int, payload is @byte) is @byte {
+        ProtoKey(field: field, wire: 2).bytes() + ProtoVarintBytes(value: payload.size()).bytes() +
+            payload;
+    }
+
+    hidden varint(field is int, value is int) is @byte {
+        confirm value >= 0 - TWO_63 && value < TWO_64
+            else throw ProtoError.out_of_range(field, "a varint is -2^63..2^64-1");
+        ProtoVarintBytes(value: if value < 0: value + TWO_64 else: value).bytes();
+    }
+
+    hidden zigzag(field is int, value is int) is @byte {
+        confirm value >= 0 - TWO_63 && value < TWO_63
+            else throw ProtoError.out_of_range(field, "a sint is -2^63..2^63-1");
+        ProtoVarintBytes(value: if value < 0: (0 - value) * 2 - 1 else: value * 2).bytes();
+    }
+
+    hidden little(value is int, size is int, signedness is Signedness) is @byte {
+        IntegerBytes(value: value, size: size, signedness: signedness, order: ByteOrder.little)
+            .bytes();
+    }
+
+    test "known encodings" {
+        test.is(ProtoWriter().int(1, 150).encoded(), [byte(8), byte(150), byte(1)]);
+        test.is(ProtoWriter().string(2, "testing").encoded().take(2), [byte(18), byte(7)]);
+        test.is(ProtoWriter().int(1, -1).encoded().size(), 11);
+        test.is(ProtoWriter().sint(1, -1).encoded(), [byte(8), byte(1)]);
+        test.is(ProtoWriter().sint(1, 1).encoded(), [byte(8), byte(2)]);
+        test.is(ProtoWriter().ints(4, [3, 270, 86942]).encoded(), [
+            byte(34),
+            byte(6),
+            byte(3),
+            byte(142),
+            byte(2),
+            byte(158),
+            byte(167),
+            byte(5)
+        ]);
+        test.is(ProtoWriter().ints(4, []).encoded().size(), 0);
+        test.is(
+            ProtoWriter().fixed32(5, 1).encoded(),
+            [byte(45), byte(1), byte(0), byte(0), byte(0)]
+        );
+        test.throws(ProtoError) {
+            ProtoWriter().fixed32(1, -1).encoded();
+        };
+        test.throws(ProtoError) {
+            ProtoWriter().int(0, 1).encoded();
+        };
+        test.throws(ProtoError) {
+            ProtoWriter().int(1, TWO_64).encoded();
+        };
+    }
+}
+
+// A field number and wire type as a key varint.
+hidden object ProtoKey {
+    has field, wire is int;
+
+    ProtoKey(field is int, wire is int) {
+        confirm field >= 1 && field <= MAX_FIELD
+            else throw ProtoError.out_of_range(field, "a field number is 1..536870911");
+        self.field = field;
+        self.wire = wire;
+    }
+
+    bytes() is @byte {
+        ProtoVarintBytes(value: field * 8 + wire).bytes();
+    }
+}
+
+// A non-negative integer below 2^64 as a varint.
+hidden object ProtoVarintBytes {
+    has value is int;
+
+    ProtoVarintBytes(:value);
+
+    bytes() is @byte {
+        let rest = Cell(value);
+        let out is @byte = [];
+        let all = Cell(out);
+        loop {
+            let low = rest.value() % 128;
+            rest.replace(int(rest.value() / 128));
+            if rest.value() == 0 {
+                all.replace(all.value() + [byte(low)]);
+                last;
+            }
+            all.replace(all.value() + [byte(low + 128)]);
+        }
+        all.value();
+    }
+}
+
+// A received message, read field by field. The bytes are checked when it is
+// made: ProtoError when they are not a well-formed message.
+//
+// ```okkama
+// let message = ProtoMessage(ProtoWriter().string(1, "Ada").ints(8, [1, -2]).encoded());
+// let name = message.string(1);   // "Ada"
+// let values = message.ints(8);   // [1, -2]
+// let age = message.int(2);       // 0: absent
+// ```
+object ProtoMessage {
+    has fields is @ProtoField;
+
+    // bytes as a message; ProtoError when they are not one.
+    ProtoMessage(bytes is @byte) {
+        fields = ProtoScan(bytes: bytes).fields();
+    }
+
+    // Whether field occurs at all.
+    has(field is int) is bool {
+        fields.any() -> item {
+            item.number() == field;
+        };
+    }
+
+    // The field numbers present, in order, repeated as they occur.
+    numbers() is @int {
+        fields.map() -> item {
+            item.number();
+        };
+    }
+
+    // An int32, int64 or enum field (two's complement); 0 when absent.
+    int(field is int) is int {
+        let raw = self.scalar(field, 0);
+        if raw >= TWO_63: raw - TWO_64 else: raw;
+    }
+
+    // A uint32 or uint64 field; 0 when absent.
+    uint(field is int) is int {
+        self.scalar(field, 0);
+    }
+
+    // A sint32 or sint64 field (zigzag); 0 when absent.
+    sint(field is int) is int {
+        ProtoZigzag(raw: self.scalar(field, 0)).value();
+    }
+
+    // A bool field; false when absent.
+    bool(field is int) is bool {
+        self.scalar(field, 0) != 0;
+    }
+
+    // A fixed32 field; 0 when absent.
+    fixed32(field is int) is int {
+        self.scalar(field, 5);
+    }
+
+    // An sfixed32 field; 0 when absent.
+    sfixed32(field is int) is int {
+        let raw = self.scalar(field, 5);
+        if raw >= 2147483648: raw - TWO_32 else: raw;
+    }
+
+    // A fixed64 field; 0 when absent.
+    fixed64(field is int) is int {
+        self.scalar(field, 1);
+    }
+
+    // An sfixed64 field; 0 when absent.
+    sfixed64(field is int) is int {
+        let raw = self.scalar(field, 1);
+        if raw >= TWO_63: raw - TWO_64 else: raw;
+    }
+
+    // A double field; 0.0 when absent.
+    double(field is int) is float {
+        match self.last(field, 1) {
+            case Maybe.some(item): Binary(bytes: item.payload(), order: ByteOrder.little).float(
+                FloatWidth.bits64
+            );
+            case Maybe.none: 0.0;
+        }
+    }
+
+    // A float field; 0.0 when absent.
+    float32(field is int) is float {
+        match self.last(field, 5) {
+            case Maybe.some(item): Binary(bytes: item.payload(), order: ByteOrder.little).float(
+                FloatWidth.bits32
+            );
+            case Maybe.none: 0.0;
+        }
+    }
+
+    // A string field; "" when absent.
+    string(field is int) is string {
+        let empty is @byte = [];
+        self.text(field, match self.last(field, 2) {
+            case Maybe.some(item): item.payload();
+            case Maybe.none: empty;
+        });
+    }
+
+    // A bytes field; [] when absent.
+    bytes(field is int) is @byte {
+        let empty is @byte = [];
+        match self.last(field, 2) {
+            case Maybe.some(item): item.payload();
+            case Maybe.none: empty;
+        }
+    }
+
+    // A message field, all its occurrences merged; none when absent.
+    message(field is int) is Maybe<ProtoMessage> {
+        let found = self.occurrences(field, 2);
+        if found.size() == 0 {
+            return Maybe<ProtoMessage>.none;
+        }
+        let empty is @byte = [];
+        Maybe.some(ProtoMessage(found.reduce(empty) -> all, item {
+            all + item.payload();
+        }));
+    }
+
+    // A repeated message field, one message per occurrence.
+    messages(field is int) is @ProtoMessage {
+        self.occurrences(field, 2).map() -> item {
+            ProtoMessage(item.payload());
+        };
+    }
+
+    // A repeated string field.
+    strings(field is int) is @string {
+        self.occurrences(field, 2).map() -> item {
+            self.text(field, item.payload());
+        };
+    }
+
+    // A repeated bytes field.
+    all_bytes(field is int) is @@byte {
+        self.occurrences(field, 2).map() -> item {
+            item.payload();
+        };
+    }
+
+    // A repeated int32, int64 or enum field, packed or not.
+    ints(field is int) is @int {
+        self.varints(field).map() -> raw {
+            if raw >= TWO_63: raw - TWO_64 else: raw;
+        };
+    }
+
+    // A repeated uint32 or uint64 field, packed or not.
+    uints(field is int) is @int {
+        self.varints(field);
+    }
+
+    // A repeated sint32 or sint64 field, packed or not.
+    sints(field is int) is @int {
+        self.varints(field).map() -> raw {
+            ProtoZigzag(raw: raw).value();
+        };
+    }
+
+    // A repeated bool field, packed or not.
+    bools(field is int) is @bool {
+        self.varints(field).map() -> raw {
+            raw != 0;
+        };
+    }
+
+    // A repeated double field, packed or not.
+    doubles(field is int) is @float {
+        let found is @float = [];
+        fields.filter() -> item {
+            item.number() == field;
+        }.reduce(found) -> all, item {
+            match item.wire() {
+                case 1: all + [Binary(bytes: item.payload(), order: ByteOrder.little).float(
+                    FloatWidth.bits64
+                )];
+                case 2: all + ProtoDoubles(field: field, bytes: item.payload()).values();
+                case _: throw ProtoError.wrong_type(field, "not a double");
+            }
+        };
+    }
+
+    hidden varints(field is int) is @int {
+        let found is @int = [];
+        fields.filter() -> item {
+            item.number() == field;
+        }.reduce(found) -> all, item {
+            match item.wire() {
+                case 0: all + [item.value()];
+                case 2: all + ProtoPacked(bytes: item.payload()).values();
+                case _: throw ProtoError.wrong_type(field, "not a varint");
+            }
+        };
+    }
+
+    hidden occurrences(field is int, wire is int) is @ProtoField {
+        fields.filter() -> item {
+            item.number() == field;
+        }.map() -> item {
+            confirm item.wire() == wire
+                else throw ProtoError.wrong_type(
+                    field,
+                    "wire type " + item.wire().string() + ", not " + wire.string()
+                );
+            item;
+        };
+    }
+
+    hidden last(field is int, wire is int) is Maybe<ProtoField> {
+        let found = self.occurrences(field, wire);
+        if found.size() == 0: Maybe<ProtoField>.none else: Maybe.some(found.last());
+    }
+
+    hidden scalar(field is int, wire is int) is int {
+        match self.last(field, wire) {
+            case Maybe.some(item): item.value();
+            case Maybe.none: 0;
+        }
+    }
+
+    hidden text(field is int, bytes is @byte) is string {
+        try {
+            Utf8Decoded(bytes).string();
+        }
+        catch failure is Error {
+            throw ProtoError.wrong_type(field, "not UTF-8");
+        };
+    }
+
+    test "fields round-trip" {
+        let inner = ProtoWriter().string(1, "in").sints(2, [-1, 2]);
+        let bytes = ProtoWriter()
+            .string(1, "caf\u{e9}")
+            .int(2, -5)
+            .sint(3, -300)
+            .bytes(4, [byte(0), byte(255)])
+            .double(5, 2.5)
+            .bool(6, true)
+            .string(7, "a")
+            .string(7, "b")
+            .ints(8, [1, -2, 300])
+            .message(9, inner)
+            .fixed64(10, TWO_64 - 1)
+            .float32(11, 0.5)
+            .int(12, TWO_64 - 1)
+            .sfixed32(14, -7)
+            .sfixed64(15, -8)
+            .fixed32(16, 9)
+            .encoded();
+        let message = ProtoMessage(bytes);
+        test.is(message.string(1), "caf\u{e9}");
+        test.is(message.int(2), -5);
+        test.is(message.sint(3), -300);
+        test.is(message.bytes(4), [byte(0), byte(255)]);
+        test.is(message.double(5), 2.5);
+        test.ok(message.bool(6));
+        test.is(message.strings(7), ["a", "b"]);
+        test.is(message.ints(8), [1, -2, 300]);
+        let nested = message.message(9) else panic "no inner";
+        test.is(nested.string(1), "in");
+        test.is(nested.sints(2), [-1, 2]);
+        test.is(message.fixed64(10), TWO_64 - 1);
+        test.is(message.float32(11), 0.5);
+        test.is(message.uint(12), TWO_64 - 1);
+        test.is(message.int(12), -1);
+        test.is(message.sfixed32(14), -7);
+        test.is(message.sfixed64(15), -8);
+        test.is(message.fixed32(16), 9);
+        test.is(message.int(13), 0);
+        test.is(message.string(13), "");
+        test.ok(!message.has(13));
+        test.is(message.message(13), Maybe<ProtoMessage>.none);
+    }
+
+    test "unpacked repeated, last wins, merged messages" {
+        let bytes = ProtoWriter()
+            .int(1, 1)
+            .int(1, 2)
+            .ints(1, [3, 4])
+            .message(2, ProtoWriter().string(1, "a"))
+            .message(2, ProtoWriter().int(2, 7))
+            .string(3, "first")
+            .string(3, "second")
+            .encoded();
+        let message = ProtoMessage(bytes);
+        test.is(message.ints(1), [1, 2, 3, 4]);
+        test.is((message.message(2) else panic "none").string(1), "a");
+        test.is((message.message(2) else panic "none").int(2), 7);
+        test.is(message.messages(2).size(), 2);
+        test.is(message.string(3), "second");
+        test.is(message.numbers(), [1, 1, 1, 2, 2, 3, 3]);
+    }
+
+    test "bad input is refused" {
+        test.is(
+            test.throws(ProtoError) {
+                ProtoMessage([byte(8)]);
+            },
+            ProtoError.truncated(1)
+        );
+        test.throws(ProtoError) {
+            ProtoMessage([byte(18), byte(5), byte(1)]);
+        };
+        test.throws(ProtoError) {
+            ProtoMessage([byte(11)]);
+        };
+        test.throws(ProtoError) {
+            ProtoMessage([byte(0), byte(0)]);
+        };
+        let eleven = [
+            byte(8),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(255),
+            byte(1)
+        ];
+        test.throws(ProtoError) {
+            ProtoMessage(eleven);
+        };
+        let text = ProtoMessage(ProtoWriter().bytes(1, [byte(255)]).encoded());
+        test.throws(ProtoError) {
+            text.string(1);
+        };
+        test.throws(ProtoError) {
+            text.int(1);
+        };
+        test.is(ProtoMessage([]).numbers(), []);
+    }
+}
+
+// A zigzag varint as a signed integer.
+hidden object ProtoZigzag {
+    has raw is int;
+
+    ProtoZigzag(:raw);
+
+    value() is int {
+        if raw % 2 == 0: int(raw / 2) else: 0 - int((raw + 1) / 2);
+    }
+}
+
+// The varints of a packed field.
+hidden object ProtoPacked {
+    has bytes is @byte;
+
+    ProtoPacked(:bytes);
+
+    values() is @int {
+        let scan = ProtoScan(bytes: bytes);
+        let at = Cell(0);
+        let found is @int = [];
+        let all = Cell(found);
+        loop {
+            last if at.value() >= bytes.size();
+            let value = scan.varint(at.value());
+            all.replace(all.value() + [value.value()]);
+            at.replace(value.after());
+        }
+        all.value();
+    }
+}
+
+// The doubles of a packed field.
+hidden object ProtoDoubles {
+    has field is int;
+    has bytes is @byte;
+
+    ProtoDoubles(:field, :bytes);
+
+    values() is @float {
+        confirm bytes.size() % 8 == 0
+            else throw ProtoError.wrong_type(field, "packed doubles of a bad size");
+        (0..int(bytes.size() / 8)).map() -> index {
+            Binary(bytes: bytes.slice(index * 8, index * 8 + 8), order: ByteOrder.little).float(
+                FloatWidth.bits64
+            );
+        };
+    }
+}

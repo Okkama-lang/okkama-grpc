@@ -1,0 +1,900 @@
+module grpc;
+
+// A gRPC client for Okkama: unary calls and server streams over HTTP/2, with
+// metadata, deadlines, cancellation, TLS and typed status errors. It wraps
+// the Rust client tonic through a native extension (grpc/native). Messages
+// are bytes; build and read them with grpc/proto's ProtoWriter and
+// ProtoMessage.
+//
+//     let channel = await GrpcTarget("http://localhost:50061").channel();
+//     let reply = await channel.call(
+//         GrpcCall("/okkama.grpc.test.v1.Echo/Say", ProtoWriter().string(1, "Ada"))
+//             .limited(Duration(seconds: 2.rat()))
+//     );
+//     let text = ProtoMessage(reply).string(1);
+//
+//     let stream = await channel.stream(GrpcCall("/okkama.grpc.test.v1.Echo/Count", request));
+//     for await stream -> tick { ... }
+//
+// What happens, exactly:
+//
+// - A call's status is the server's answer, or the client's own (no
+//   connection, deadline passed, cancelled), with GrpcOutcome saying whether
+//   the server may have run the call. call() and a stream's next() throw
+//   GrpcError.status for any status but OK; unary() returns every status.
+// - This package never retries. After `unknown` the call may have run,
+//   partly or fully; calling again can run it twice.
+// - A deadline (GrpcCall.limited) is sent to the server as grpc-timeout and
+//   enforced here: when it passes the call ends with deadline_exceeded and
+//   the server is told (RST_STREAM). Within and task cancellation end the
+//   wait at once and cancel the call on the server the same way, but send
+//   no deadline.
+// - A stream holds at most GrpcOptions.stream_buffer received messages. A
+//   reader that falls behind stops the transfer (HTTP/2 flow control) instead
+//   of growing memory. A next() that is cancelled loses nothing: the message
+//   it may have taken comes with the following next().
+// - Cancelling a stream, or letting it go out of scope, cancels the call on
+//   the server; a channel can be used again at once.
+
+import "native" as wire;
+import "proto" take ProtoMessage, ProtoWriter;
+import "crypto/secret" take SecretBytes;
+import "encoding/utf" take Utf8Decoded, Utf8Encoded;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+
+// The gRPC status codes.
+enum GrpcCode = (
+    // Not an error.
+    ok,
+    // The call was cancelled, usually by the caller.
+    cancelled,
+    // An error without a better code, or a status the client cannot read.
+    unknown,
+    // The request is invalid whatever the server's state.
+    invalid_argument,
+    // The deadline passed before the call completed.
+    deadline_exceeded,
+    // An entity was not found.
+    not_found,
+    // An entity to create exists already.
+    already_exists,
+    // The caller may not do this.
+    permission_denied,
+    // A quota or resource ran out.
+    resource_exhausted,
+    // The system is not in a state that allows the call.
+    failed_precondition,
+    // The call was aborted, typically by a concurrency conflict.
+    aborted,
+    // An argument is outside the valid range.
+    out_of_range,
+    // The server does not implement the method.
+    unimplemented,
+    // The server or the client broke an invariant.
+    internal,
+    // The service cannot be reached now; often transient.
+    unavailable,
+    // Data was lost or corrupted.
+    data_loss,
+    // The caller is not authenticated.
+    unauthenticated
+);
+
+// Whether the server may have run a call.
+enum GrpcOutcome = (
+    // The server answered: the status is its own, or the client's verdict on
+    // its response (for example a message over the size limit).
+    answered,
+    // The request never left (no connection, TLS refused): the server did
+    // not run it, and calling again is safe.
+    not_sent,
+    // It may have run, partly or fully: the deadline passed, the call was
+    // cancelled, or the connection broke after the request left.
+    unknown
+);
+
+// Why a gRPC operation failed.
+//
+// - `invalid_options`: a setting, method, metadata entry or deadline was
+//   refused; nothing was sent.
+// - `closed`: the channel was closed before the call.
+// - `status`: the call ended with a status other than OK; message is the
+//   server's status message or the client's description. It never holds
+//   metadata values, message bytes or key material. Status details and
+//   trailers are on GrpcReply and GrpcStream.
+enum GrpcError is Error = (
+    invalid_options(reason is string),
+    closed,
+    status(code is GrpcCode, message is string, outcome is GrpcOutcome)
+);
+
+// Numbers and names of codes and outcomes.
+hidden object GrpcCodes {
+    GrpcCodes();
+
+    code(number is int) is GrpcCode {
+        match number {
+            case 0: GrpcCode.ok;
+            case 1: GrpcCode.cancelled;
+            case 3: GrpcCode.invalid_argument;
+            case 4: GrpcCode.deadline_exceeded;
+            case 5: GrpcCode.not_found;
+            case 6: GrpcCode.already_exists;
+            case 7: GrpcCode.permission_denied;
+            case 8: GrpcCode.resource_exhausted;
+            case 9: GrpcCode.failed_precondition;
+            case 10: GrpcCode.aborted;
+            case 11: GrpcCode.out_of_range;
+            case 12: GrpcCode.unimplemented;
+            case 13: GrpcCode.internal;
+            case 14: GrpcCode.unavailable;
+            case 15: GrpcCode.data_loss;
+            case 16: GrpcCode.unauthenticated;
+            case _: GrpcCode.unknown;
+        }
+    }
+
+    outcome(number is int) is GrpcOutcome {
+        match number {
+            case 0: GrpcOutcome.answered;
+            case 1: GrpcOutcome.not_sent;
+            case _: GrpcOutcome.unknown;
+        }
+    }
+
+    test "numbers become codes" {
+        let codes = GrpcCodes();
+        test.is(codes.code(5), GrpcCode.not_found);
+        test.is(codes.code(16), GrpcCode.unauthenticated);
+        test.is(codes.code(2), GrpcCode.unknown);
+        test.is(codes.code(99), GrpcCode.unknown);
+        test.is(codes.outcome(1), GrpcOutcome.not_sent);
+    }
+}
+
+// A whole number of milliseconds of a duration, at least 1.
+hidden object GrpcMillis {
+    has origin is Duration;
+    has setting is string;
+
+    GrpcMillis(:origin, :setting);
+
+    count() is int {
+        let millis = int(origin.nanoseconds() / 1000000);
+        confirm millis >= 1
+            else throw GrpcError.invalid_options(setting + " must be at least 1 ms");
+        millis;
+    }
+}
+
+// TLS: the server's certificate chain is always verified, against trusted
+// roots, and its name against the target's host (or the name given to
+// `named`). There is no mode without verification.
+object GrpcTls {
+    has authority, certificate, key, domain is string;
+
+    // The system's trusted roots.
+    GrpcTls() {
+        authority = "";
+        certificate = "";
+        key = "";
+        domain = "";
+    }
+
+    // The roots in the PEM file authority.
+    GrpcTls(authority is string) {
+        confirm authority != ""
+            else throw GrpcError.invalid_options("authority must name a PEM file");
+        self.authority = authority;
+        certificate = "";
+        key = "";
+        domain = "";
+    }
+
+    // The roots in authority ("" for the system's), authenticating with the
+    // PEM certificate chain and key files (mutual TLS).
+    GrpcTls(authority is string, certificate is string, key is string) {
+        confirm certificate != "" && key != ""
+            else throw GrpcError.invalid_options("a client certificate needs its key");
+        self.authority = authority;
+        self.certificate = certificate;
+        self.key = key;
+        domain = "";
+    }
+
+    // The same settings, verifying the server's certificate against domain
+    // instead of the target's host.
+    named(domain is string) is ^GrpcTls {
+        confirm domain != "" else throw GrpcError.invalid_options("domain must be nonempty");
+        ^domain = domain;
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        [
+            "ca_file": authority,
+            "client_certificate": certificate,
+            "client_key": key,
+            "domain": domain
+        ];
+    }
+}
+
+// Channel settings, each with a default.
+object GrpcOptions {
+    has connect_timeout is Duration;
+    has max_message_bytes, stream_buffer, stream_window, connection_window is int;
+    has keepalive is Maybe<Duration>;
+
+    // 10 s to connect (TCP and TLS); messages up to 4 MiB each way; 16
+    // buffered messages per stream; HTTP/2 windows of 1 MiB per stream and
+    // 4 MiB per connection; no keepalive pings unless keepalive is given.
+    GrpcOptions(
+        connect_timeout is Duration = Duration(seconds: 10.rat()),
+        max_message_bytes is int = 4194304,
+        stream_buffer is int = 16,
+        stream_window is int = 1048576,
+        connection_window is int = 4194304,
+        keepalive is Maybe<Duration> = Maybe<Duration>.none
+    ) {
+        confirm max_message_bytes >= 1 && max_message_bytes <= 1073741824
+            else throw GrpcError.invalid_options("max_message_bytes must be 1..1073741824");
+        confirm stream_buffer >= 1 && stream_buffer <= 65536
+            else throw GrpcError.invalid_options("stream_buffer must be 1..65536");
+        confirm stream_window >= 65535
+            && stream_window <= 1073741824
+            && connection_window >= stream_window
+            && connection_window <= 2147483647
+            else throw GrpcError.invalid_options(
+                "stream_window must be 65535..1073741824 and connection_window at least as large"
+            );
+        self.connect_timeout = connect_timeout;
+        self.max_message_bytes = max_message_bytes;
+        self.stream_buffer = stream_buffer;
+        self.stream_window = stream_window;
+        self.connection_window = connection_window;
+        self.keepalive = keepalive;
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        let pings = match keepalive {
+            case Maybe.some(interval): GrpcMillis(origin: interval, setting: "keepalive")
+                .count()
+                .string();
+            case Maybe.none: "0";
+        };
+        [
+            "connect_timeout_ms": GrpcMillis(origin: connect_timeout, setting: "connect_timeout")
+                .count()
+                .string(),
+            "max_message_bytes": max_message_bytes.string(),
+            "stream_buffer": stream_buffer.string(),
+            "stream_window": stream_window.string(),
+            "connection_window": connection_window.string(),
+            "keepalive_ms": pings
+        ];
+    }
+
+    test "options validate their ranges" {
+        test.throws(GrpcError) {
+            GrpcOptions(stream_buffer: 0);
+        };
+        test.throws(GrpcError) {
+            GrpcOptions(stream_window: 1000);
+        };
+        test.throws(GrpcError) {
+            GrpcOptions(stream_window: 2097152, connection_window: 1048576);
+        };
+        let settings = GrpcOptions(
+            stream_buffer: 4,
+            keepalive: Maybe.some(Duration(seconds: 30.rat()))
+        ).settings();
+        test.is(settings["stream_buffer"], "4");
+        test.is(settings["keepalive_ms"], "30000");
+        test.is(GrpcOptions().settings()["connect_timeout_ms"], "10000");
+    }
+}
+
+// A server to call: where it is and how to reach it.
+object GrpcTarget {
+    has target is string;
+    has tls is @GrpcTls;
+    has options is GrpcOptions;
+
+    // target is http://host:port (plaintext HTTP/2) or https://host:port
+    // (TLS with the system's roots).
+    GrpcTarget(target is string) {
+        confirm target.starts_with("http://") || target.starts_with("https://")
+            else throw GrpcError.invalid_options("the target must start with http:// or https://");
+        self.target = target;
+        tls = [];
+        options = GrpcOptions();
+    }
+
+    // target is https://host:port, verified with tls.
+    GrpcTarget(target is string, tls is GrpcTls) {
+        confirm target.starts_with("https://")
+            else throw GrpcError.invalid_options("TLS needs an https:// target");
+        self.target = target;
+        self.tls = [tls];
+        options = GrpcOptions();
+    }
+
+    // The same target with options.
+    tuned(options is GrpcOptions) is ^GrpcTarget {
+        ^options = options;
+    }
+
+    // A channel to the target. It connects on the first call, and again
+    // after a failure; any number of tasks may call through it at once.
+    async channel() is GrpcChannel {
+        let settings = tls.reduce(options.settings() + ["target": target]) -> all, item {
+            all + item.settings();
+        };
+        let state = try {
+            await wire.channel(settings);
+        }
+        catch failure is NativeFailure {
+            throw GrpcNative(failure: failure).error();
+        };
+        GrpcChannel(state: state);
+    }
+
+    test "targets are checked" {
+        test.throws(GrpcError) {
+            GrpcTarget("localhost:50051");
+        };
+        test.throws(GrpcError) {
+            GrpcTarget("http://localhost:50051", GrpcTls());
+        };
+        test.throws(GrpcError) {
+            GrpcTls("ca.pem", "", "key.pem");
+        };
+    }
+}
+
+// Metadata a server sent: names (lowercase) with their values, in order;
+// a name may repeat. Values of names ending in -bin are arbitrary bytes,
+// others ASCII text.
+object GrpcMetadata {
+    has names is @string;
+    has values is @@byte;
+
+    // Parallel arrays of names and values.
+    GrpcMetadata(names is @string, values is @@byte) {
+        confirm names.size() == values.size() else panic "metadata arrays differ in length";
+        self.names = names;
+        self.values = values;
+    }
+
+    // The names in order.
+    names() is @string {
+        names;
+    }
+
+    // The first value of name as bytes.
+    bytes(name is string) is Maybe<@byte> {
+        let at = names.index_of(name) else -1;
+        if at < 0: Maybe<@byte>.none else: Maybe.some(values[at]);
+    }
+
+    // The first value of name as text; InvalidUtf8 for bytes that are not.
+    text(name is string) is Maybe<string> {
+        match self.bytes(name) {
+            case Maybe.some(value): Maybe.some(Utf8Decoded(value).string());
+            case Maybe.none: Maybe<string>.none;
+        }
+    }
+
+    // Every value of name, in order.
+    all(name is string) is @@byte {
+        let found is @@byte = [];
+        (0..names.size()).reduce(found) -> list, index {
+            if names[index] == name: list + [values[index]] else: list;
+        };
+    }
+
+    // How many entries there are.
+    size() is int {
+        names.size();
+    }
+
+    test "lookups by name" {
+        let metadata = GrpcMetadata(
+            names: ["x-a", "x-b-bin", "x-a"],
+            values: [Utf8Encoded("1").bytes(), [byte(0), byte(255)], Utf8Encoded("2").bytes()]
+        );
+        test.is(metadata.text("x-a"), Maybe.some("1"));
+        test.is(metadata.bytes("x-b-bin"), Maybe.some([byte(0), byte(255)]));
+        test.is(metadata.all("x-a").size(), 2);
+        test.is(metadata.text("missing"), Maybe<string>.none);
+    }
+}
+
+// One entry of a status's details: a google.protobuf.Any.
+object GrpcDetail {
+    has kind is string;
+    has encoded is @byte;
+
+    // An Any of type kind holding encoded.
+    GrpcDetail(:kind, :encoded);
+
+    // The type URL, such as type.googleapis.com/google.rpc.ErrorInfo.
+    kind() is string {
+        kind;
+    }
+
+    // The encoded message.
+    encoded() is @byte {
+        encoded;
+    }
+
+    // The message, to read field by field.
+    message() is ProtoMessage {
+        ProtoMessage(encoded);
+    }
+}
+
+// A call's final status.
+object GrpcStatus {
+    has code is GrpcCode;
+    has text is string;
+    has outcome is GrpcOutcome;
+    has details is @byte;
+    has metadata is GrpcMetadata;
+
+    // A status as the native side reported it.
+    GrpcStatus(
+        code is GrpcCode,
+        text is string,
+        outcome is GrpcOutcome,
+        details is @byte,
+        metadata is GrpcMetadata
+    ) {
+        self.code = code;
+        self.text = text;
+        self.outcome = outcome;
+        self.details = details;
+        self.metadata = metadata;
+    }
+
+    // The code.
+    code() is GrpcCode {
+        code;
+    }
+
+    // Whether it is OK.
+    ok() is bool {
+        code == GrpcCode.ok;
+    }
+
+    // The status message.
+    message() is string {
+        text;
+    }
+
+    // Whether the server may have run the call.
+    outcome() is GrpcOutcome {
+        outcome;
+    }
+
+    // The grpc-status-details-bin bytes (an encoded google.rpc.Status), [] without details.
+    details() is @byte {
+        details;
+    }
+
+    // The entries of the details' google.rpc.Status (its field 3), in order.
+    detail_items() is @GrpcDetail {
+        if details.size() == 0 {
+            let empty is @GrpcDetail = [];
+            return empty;
+        }
+        ProtoMessage(details).messages(3).map() -> any {
+            GrpcDetail(kind: any.string(1), encoded: any.bytes(2));
+        };
+    }
+
+    // The metadata that came with the status: a stream's trailers, or all a
+    // failed unary call received.
+    metadata() is GrpcMetadata {
+        metadata;
+    }
+
+    // The status as an error.
+    error() is GrpcError {
+        GrpcError.status(code, text, outcome);
+    }
+
+    test "details decode into their entries" {
+        let info = ProtoWriter().string(1, "QUOTA").string(2, "okkama.test");
+        let any = ProtoWriter().string(1, "type.googleapis.com/google.rpc.ErrorInfo").bytes(
+            2,
+            info.encoded()
+        );
+        let details = ProtoWriter().int(1, 8).string(2, "slow down").message(3, any).encoded();
+        let status = GrpcStatus(
+            code: GrpcCode.resource_exhausted,
+            text: "slow down",
+            outcome: GrpcOutcome.answered,
+            details: details,
+            metadata: GrpcMetadata(names: [], values: [])
+        );
+        let items = status.detail_items();
+        test.is(items.size(), 1);
+        test.is(items[0].kind(), "type.googleapis.com/google.rpc.ErrorInfo");
+        test.is(items[0].message().string(1), "QUOTA");
+        test.is(
+            status.error(),
+            GrpcError.status(GrpcCode.resource_exhausted, "slow down", GrpcOutcome.answered)
+        );
+    }
+}
+
+// A request: the method's path, the encoded request message, metadata and
+// an optional deadline, added by successors.
+object GrpcCall {
+    has method is string;
+    has message is @byte;
+    has names is @string = [];
+    has values is @@byte = [];
+    has sensitive is @bool = [];
+    has deadline is Maybe<Duration> = Maybe<Duration>.none;
+
+    // A call of method (/package.Service/Method) with an encoded message.
+    GrpcCall(method is string, message is @byte) {
+        confirm method.starts_with("/")
+            else throw GrpcError.invalid_options(
+                "a method is /package.Service/Method"
+            );
+        self.method = method;
+        self.message = message;
+    }
+
+    // A call of method with the message a writer built.
+    GrpcCall(method is string, message is ProtoWriter) {
+        confirm method.starts_with("/")
+            else throw GrpcError.invalid_options(
+                "a method is /package.Service/Method"
+            );
+        self.method = method;
+        self.message = message.encoded();
+    }
+
+    // The call with one more metadata entry; value is visible ASCII text.
+    // Names are lowercase; they may repeat.
+    headed(name is string, value is string) is ^GrpcCall {
+        confirm !name.ends_with("-bin")
+            else throw GrpcError.invalid_options("a -bin name takes bytes, not text");
+        ^names = names + [name];
+        ^values = values + [Utf8Encoded(value).bytes()];
+        ^sensitive = sensitive + [false];
+    }
+
+    // The call with one more binary metadata entry; name ends in -bin.
+    headed(name is string, value is @byte) is ^GrpcCall {
+        confirm name.ends_with("-bin")
+            else throw GrpcError.invalid_options("a binary value needs a name ending in -bin");
+        ^names = names + [name];
+        ^values = values + [value];
+        ^sensitive = sensitive + [false];
+    }
+
+    // The call with a secret metadata entry, such as authorization: sent
+    // with HPACK's never-indexed flag and never shown in errors.
+    concealed(name is string, value is SecretBytes) is ^GrpcCall {
+        ^names = names + [name];
+        ^values = values + [value.export_bytes()];
+        ^sensitive = sensitive + [true];
+    }
+
+    // The call with a deadline: the server gets it as grpc-timeout, and the
+    // call ends with deadline_exceeded when it passes.
+    limited(deadline is Duration) is ^GrpcCall {
+        GrpcMillis(origin: deadline, setting: "a deadline").count();
+        ^deadline = Maybe.some(deadline);
+    }
+
+    // The fields the native side takes.
+    cap Wire {
+        // The method's path.
+        method is string {
+            method;
+        }
+
+        // The encoded message.
+        message is @byte {
+            message;
+        }
+
+        // Metadata names.
+        names is @string {
+            names;
+        }
+
+        // Metadata values.
+        values is @@byte {
+            values;
+        }
+
+        // Which entries are secret.
+        sensitive is @bool {
+            sensitive;
+        }
+
+        // The deadline in milliseconds, 0 for none.
+        deadline is int {
+            match deadline {
+                case Maybe.some(limit): int(limit.nanoseconds() / 1000000);
+                case Maybe.none: 0;
+            }
+        }
+    }
+
+    test "successors add without touching the original" {
+        let plain = GrpcCall("/a.B/C", ProtoWriter().int(1, 1));
+        let full = plain.headed("x-trace", "abc")
+            .headed("x-raw-bin", [byte(0), byte(255)])
+            .concealed("authorization", SecretBytes("Bearer t"))
+            .limited(Duration(seconds: 3 / 2));
+        test.is(plain::Wire::names.size(), 0);
+        test.is(plain::Wire::deadline, 0);
+        test.is(full::Wire::names, ["x-trace", "x-raw-bin", "authorization"]);
+        test.is(full::Wire::sensitive, [false, false, true]);
+        test.is(full::Wire::deadline, 1500);
+        test.is(plain::Wire::message, [byte(8), byte(1)]);
+        test.throws(GrpcError) {
+            plain.headed("x-raw-bin", "text")::Wire::deadline;
+        };
+        test.throws(GrpcError) {
+            plain.limited(Duration(seconds: 0.rat()))::Wire::deadline;
+        };
+        test.throws(GrpcError) {
+            GrpcCall("Say", ProtoWriter())::Wire::deadline;
+        };
+    }
+}
+
+// A completed unary call, whatever its status.
+object GrpcReply {
+    has status is GrpcStatus;
+    has message is @byte;
+    has metadata is GrpcMetadata;
+
+    // A reply as the native side reported it.
+    GrpcReply(:status, :message, :metadata);
+
+    // Whether the status is OK.
+    ok() is bool {
+        status.ok();
+    }
+
+    // The status.
+    status() is GrpcStatus {
+        status;
+    }
+
+    // The response message; GrpcError.status when the status is not OK.
+    message() is @byte {
+        confirm status.ok() else throw status.error();
+        message;
+    }
+
+    // All metadata the server sent: headers and trailers.
+    metadata() is GrpcMetadata {
+        metadata;
+    }
+}
+
+// A channel to one server. Any number of tasks may call through it at once.
+object GrpcChannel {
+    has state is wire.Channel;
+
+    // Owns state.
+    GrpcChannel(state is wire.Channel) {
+        self.state = state;
+    }
+
+    destroy {
+        wire.release_channel(state);
+    }
+
+    // Calls a unary method and returns the response message; GrpcError.status
+    // when the status is not OK.
+    async call(call is GrpcCall) is @byte {
+        (await self.unary(call)).message();
+    }
+
+    // Calls a unary method and returns its reply, whatever its status.
+    async unary(call is GrpcCall) is GrpcReply {
+        let reply = try {
+            await wire.unary(
+                state,
+                call::Wire::method,
+                call::Wire::message,
+                call::Wire::names,
+                call::Wire::values,
+                call::Wire::sensitive,
+                call::Wire::deadline
+            );
+        }
+        catch failure is NativeFailure {
+            throw GrpcNative(failure: failure).error();
+        };
+        defer wire.release_reply(reply);
+        let read = GrpcRead(reply: reply);
+        GrpcReply(
+            status: read.status(),
+            message: wire.reply_message(reply),
+            metadata: read.metadata()
+        );
+    }
+
+    // Calls a server-streaming method. Waits for the response headers, or
+    // for the status when the server answers without messages; read the
+    // messages with next() or `for await`.
+    async stream(call is GrpcCall) is GrpcStream {
+        let state = try {
+            await wire.open(
+                self.state,
+                call::Wire::method,
+                call::Wire::message,
+                call::Wire::names,
+                call::Wire::values,
+                call::Wire::sensitive,
+                call::Wire::deadline
+            );
+        }
+        catch failure is NativeFailure {
+            throw GrpcNative(failure: failure).error();
+        };
+        GrpcStream(state: state);
+    }
+
+    // Stops taking calls; calls and streams already running go on. Calling
+    // it again does nothing.
+    close() is void {
+        wire.close_channel(state);
+    }
+
+    // Whether close was called.
+    closed() is bool {
+        wire.channel_closed(state);
+    }
+}
+
+// A server stream. One task should read it at a time.
+object GrpcStream {
+    has state is wire.Stream;
+    has seen is Atomic<int>;
+    has ending is Atomic<@GrpcStatus>;
+
+    // Owns state.
+    GrpcStream(state is wire.Stream) {
+        self.state = state;
+        seen = Atomic(0);
+        let empty is @GrpcStatus = [];
+        ending = Atomic(empty);
+    }
+
+    destroy {
+        wire.release_stream(state);
+    }
+
+    // The next message, waiting as long as it takes; none once the stream
+    // ended with OK, GrpcError.status when it ended with another status.
+    // Bound it with Within or cancel the task: the wait ends at once, the
+    // stream stays usable, and the message it may have taken comes with the
+    // next call.
+    async next() is Maybe<@byte> {
+        loop {
+            let polled = try {
+                await wire.next(state, seen.value(), 1000);
+            }
+            catch failure is NativeFailure {
+                throw GrpcNative(failure: failure).error();
+            };
+            match polled {
+                case Maybe.some(reply) {
+                    last self.read(reply);
+                }
+                case Maybe.none {
+                    next;
+                }
+            }
+        }
+    }
+
+    hidden read(reply is wire.Reply) is Maybe<@byte> {
+        defer wire.release_reply(reply);
+        let numbers = wire.reply_numbers(reply);
+        if numbers[1] == 0 {
+            seen.replace(numbers[0]);
+            return Maybe.some(wire.reply_message(reply));
+        }
+        let status = GrpcRead(reply: reply).status();
+        ending.replace([status]);
+        confirm status.ok() else throw status.error();
+        Maybe<@byte>.none;
+    }
+
+    // The response headers; empty when the server answered with a status only.
+    headers() is GrpcMetadata {
+        GrpcMetadata(
+            names: wire.stream_header_names(state),
+            values: wire.stream_header_values(state)
+        );
+    }
+
+    // The final status, once next() reached it.
+    status() is Maybe<GrpcStatus> {
+        let ended = ending.value();
+        if ended.size() == 0: Maybe<GrpcStatus>.none else: Maybe.some(ended[0]);
+    }
+
+    // The trailers, once next() reached the end; empty before.
+    trailers() is GrpcMetadata {
+        match self.status() {
+            case Maybe.some(status): status.metadata();
+            case Maybe.none: GrpcMetadata(names: [], values: []);
+        }
+    }
+
+    // Received messages held now (at most GrpcOptions.stream_buffer).
+    buffered() is int {
+        wire.stream_buffered(state);
+    }
+
+    // Cancels the call: the server sees it cancelled (RST_STREAM), queued
+    // messages are dropped, and next() throws GrpcError.status with
+    // cancelled. Does nothing after the end.
+    cancel() is void {
+        wire.cancel_stream(state);
+    }
+}
+
+// Reads the status and metadata of a native reply.
+hidden object GrpcRead {
+    has reply is wire.Reply;
+
+    GrpcRead(:reply);
+
+    status() is GrpcStatus {
+        let numbers = wire.reply_numbers(reply);
+        let codes = GrpcCodes();
+        GrpcStatus(
+            code: codes.code(numbers[2]),
+            text: wire.reply_status_message(reply),
+            outcome: codes.outcome(numbers[3]),
+            details: wire.reply_details(reply),
+            metadata: self.metadata()
+        );
+    }
+
+    metadata() is GrpcMetadata {
+        GrpcMetadata(
+            names: wire.reply_metadata_names(reply),
+            values: wire.reply_metadata_values(reply)
+        );
+    }
+}
+
+// A native failure as GrpcError.
+hidden object GrpcNative {
+    has failure is NativeFailure;
+
+    GrpcNative(:failure);
+
+    error() is GrpcError {
+        match failure.code() {
+            case "invalid_options": GrpcError.invalid_options(failure.message());
+            case "closed": GrpcError.closed;
+            case _: GrpcError.status(
+                GrpcCode.internal,
+                failure.code() + ": " + failure.message(),
+                GrpcOutcome.unknown
+            );
+        }
+    }
+}

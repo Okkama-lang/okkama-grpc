@@ -1,0 +1,97 @@
+module grpc/native;
+
+// The native extension of okkama-grpc (ABI 1). Use the wrapper module grpc;
+// these declarations match the Rust exports in native/src/lib.rs. A gRPC
+// status is a Reply, not a failure; failures are NativeFailure with code()
+// invalid_options or closed.
+
+// A channel to one server; GrpcChannel owns and releases it.
+native object Channel;
+
+// An open server stream; GrpcStream owns and releases it (which cancels it).
+native object Stream;
+
+// A unary reply or one stream item; read at once by the wrapper and released.
+native object Reply;
+
+// Creates a channel from settings: target (http://host:port or https://host:port), ca_file,
+// client_certificate, client_key, domain, connect_timeout_ms, max_message_bytes, stream_buffer,
+// stream_window, connection_window, keepalive_ms, user_agent. Connects on the first call.
+native async channel(settings is %string:string) is Channel;
+
+// Stops taking calls; running calls and streams go on.
+native close_channel(channel is Channel) is void;
+
+// Whether close_channel was called.
+native channel_closed(channel is Channel) is bool;
+
+// Releases the host reference; the connection closes when no call uses it.
+native release_channel(channel is Channel) is void;
+
+// Makes a unary call and waits for its reply, whatever its status; metadata as parallel arrays,
+// deadline_ms 0 for none.
+native async unary(
+    channel is Channel,
+    method is string,
+    message is @byte,
+    names is @string,
+    values is @@byte,
+    sensitive is @bool,
+    deadline_ms is int
+) is Reply;
+
+// Opens a server stream and waits for its response headers, or its status when the server
+// answers without messages.
+native async open(
+    channel is Channel,
+    method is string,
+    message is @byte,
+    names is @string,
+    values is @@byte,
+    sensitive is @bool,
+    deadline_ms is int
+) is Stream;
+
+// The next item within wait_ms, or none; an item newer than seen that was handed out before
+// comes again. After the last message comes the end, on every call.
+native async next(stream is Stream, seen is int, wait_ms is int) is Maybe<Reply>;
+
+// Response header names, in order.
+native stream_header_names(stream is Stream) is @string;
+
+// Response header values, in the same order.
+native stream_header_values(stream is Stream) is @@byte;
+
+// Messages the stream holds now.
+native stream_buffered(stream is Stream) is int;
+
+// Cancels the call (RST_STREAM to the server); the stream ends with CANCELLED.
+native cancel_stream(stream is Stream) is void;
+
+// Releases the host reference; a stream nobody holds is cancelled.
+native release_stream(stream is Stream) is void;
+
+// Sequence, has status (0 or 1), code (-1 without status), outcome (0 answered, 1 not sent,
+// 2 unknown; -1 without status), has message (0 or 1).
+native reply_numbers(reply is Reply) is @int;
+
+// The message bytes, or [].
+native reply_message(reply is Reply) is @byte;
+
+// The status message, or "".
+native reply_status_message(reply is Reply) is string;
+
+// The status details (an encoded google.rpc.Status), or [].
+native reply_details(reply is Reply) is @byte;
+
+// Metadata names: all a unary call received, or a stream's trailers.
+native reply_metadata_names(reply is Reply) is @string;
+
+// Metadata values in the same order; -bin values decoded.
+native reply_metadata_values(reply is Reply) is @@byte;
+
+// Releases the reply.
+native release_reply(reply is Reply) is void;
+
+// Call and stream tasks alive in this process; 0 once everything ended.
+native workers() is int;
