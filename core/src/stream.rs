@@ -190,11 +190,7 @@ impl Stream {
                 return Err(Failure::cancelled());
             }
             if stream.task.is_finished() && stream.queue.lock().headers.is_none() {
-                stream.queue.finish(StatusInfo::local(
-                    tonic::Code::Internal,
-                    "the stream's task failed",
-                    crate::status::Outcome::Unknown,
-                ));
+                stream.queue.finish(failed_task());
             }
         }
     }
@@ -225,6 +221,13 @@ impl Stream {
             }
             if let Some((sequence, status)) = &state.end {
                 return Some(Item::End { sequence: *sequence, status: status.clone() });
+            }
+            if self.task.is_finished() {
+                // The task ended without an end: it panicked (tonic can, on a
+                // malformed status header). End the stream instead of waiting forever.
+                let sequence = state.last + 1;
+                state.end = Some((sequence, failed_task()));
+                continue;
             }
             let now = std::time::Instant::now();
             if now >= limit || stop() {
@@ -257,6 +260,11 @@ impl Stream {
     }
 }
 
+/// The status of a stream whose task ended without one.
+fn failed_task() -> StatusInfo {
+    StatusInfo::local(tonic::Code::Internal, "the stream's task failed", crate::status::Outcome::Unknown)
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         self.task.abort();
@@ -274,6 +282,18 @@ mod tests {
     fn stream(queue: Arc<Queue>) -> Stream {
         let task = runtime().spawn(std::future::pending::<()>()).abort_handle();
         Stream { queue, task }
+    }
+
+    #[test]
+    fn a_task_that_died_ends_the_stream() {
+        let queue = queue(2);
+        let task = runtime().spawn(async {}).abort_handle();
+        let stream = Stream { queue, task };
+        std::thread::sleep(Duration::from_millis(20));
+        match stream.next(0, Duration::from_secs(5), &crate::wait::never) {
+            Some(Item::End { status, .. }) => assert_eq!(status.code, tonic::Code::Internal as i32),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, work/grpc-package]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.2"
+  RUST_VERSION: "1.97"
+  CARGO_TERM_COLOR: never
+  OKKAMA_FILES: src/grpc.ok src/proto.ok src/native.ok tests/live.ok tests/interop.ok
+
+jobs:
+  okkama:
+    name: Okkama modules (released 0.7.2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install released Okkama/Blade (sha256 checked)
+        run: |
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check $OKKAMA_FILES
+      - name: Lint (warnings fail)
+        run: |
+          for file in $OKKAMA_FILES; do
+            out="$(okkama lint "$file" 2>&1)"
+            if [ -n "$out" ]; then echo "$out"; exit 1; fi
+          done
+      - name: Check
+        run: for file in $OKKAMA_FILES; do okkama check "$file"; done
+      - name: Module tests (protobuf codec, wrapper)
+        run: okkama run -t src/proto.ok && okkama run -t src/grpc.ok
+      - name: README examples compile in an independent Blade project
+        run: |
+          scripts/readme-examples.sh
+          for example in .test/readme/*.ok; do
+            SMOKE_COMPILE_ONLY=1 SMOKE_DIR="$RUNNER_TEMP/compile-$(basename "$example" .ok)" \
+              scripts/consumer-smoke.sh "$example"
+          done
+
+  core:
+    name: Rust core (fmt, clippy, unit, live against the test server, interop with grpc-go)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - name: rustfmt
+        run: rustfmt --check --edition 2024 core/src/*.rs core/tests/*.rs native/src/lib.rs testserver/src/*.rs testserver/build.rs
+      - name: clippy (core and test server; native needs the SDK)
+        run: |
+          cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
+          cargo clippy --locked --all-targets --manifest-path testserver/Cargo.toml -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib
+      - name: Test certificates
+        run: scripts/test-certs.sh
+      - name: Live tests against the in-process test server (TLS, mutual TLS, deadlines, cancellation)
+        run: cargo test --locked --manifest-path core/Cargo.toml --test live
+      - name: Start grpcbin (grpc-go)
+        run: scripts/grpcbin-up.sh
+      - name: Interop tests against grpc-go
+        run: cargo test --locked --manifest-path core/Cargo.toml --test interop
+      - name: grpcbin log on failure
+        if: failure()
+        run: docker logs --tail 80 okkama-grpc-grpcbin || true
+
+  native-and-smoke:
+    name: Native library, Okkama end to end, Blade smoke (needs the SDK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # How Cargo reaches the unpublished okkama-ext (Okkama-lang/okkama#1238,
+      # with #1257): "git=URL,rev=REV" once it is in a public repository. Unset today.
+      OKKAMA_EXT_PATCH: ${{ vars.OKKAMA_EXT_PATCH }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: SDK availability
+        run: |
+          if [ -z "$OKKAMA_EXT_PATCH" ]; then
+            echo "::error title=BLOCKED: SDK not public::okkama-ext 0.1.0 is neither on crates.io nor in a public repository (Okkama-lang/okkama#1238). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
+            exit 1
+          fi
+      - name: Install released Okkama/Blade (sha256 checked)
+        run: |
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Start the test server and grpcbin
+        run: scripts/testserver-up.sh && scripts/grpcbin-up.sh
+      - name: README examples through blade sync/build/run in an independent project
+        run: |
+          scripts/readme-examples.sh
+          for example in quickstart statuses; do
+            SMOKE_DIR="$RUNNER_TEMP/smoke-$example" scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
+          done
+      - name: Okkama end-to-end tests through the native library
+        run: |
+          library="$(ls "$RUNNER_TEMP"/smoke-quickstart/app/target/native/grpc/extension.* | head -1)"
+          okkama run -t --ext "$library" tests/live.ok
+          okkama run -t --ext "$library" tests/interop.ok

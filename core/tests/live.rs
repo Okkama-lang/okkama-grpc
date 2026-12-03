@@ -262,6 +262,7 @@ fn a_slow_reader_holds_the_server_back_and_cancel_cleans_up() {
     std::thread::sleep(Duration::from_millis(500));
     let later = stats(&channel, tag).produced;
     assert_eq!(plateau, later, "the server kept producing while nobody read");
+    eprintln!("a reader that took 3 ticks held the server at {later} produced ticks");
     // 4 buffered + a 64 KiB stream window of 1 KiB ticks + tonic's and h2's own send buffers.
     assert!(later < 200, "the server produced {later} ticks for a reader that took 3");
     assert!(stream.buffered() <= 4);

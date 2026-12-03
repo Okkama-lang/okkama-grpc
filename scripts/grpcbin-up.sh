@@ -11,7 +11,7 @@ if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
     echo "grpcbin is already running"
     exit 0
 fi
-docker run -d --rm --name "$NAME" --platform linux/amd64 \
+docker run -d --name "$NAME" --platform linux/amd64 \
     -p 127.0.0.1:59000:9000 -p 127.0.0.1:59001:9001 "$IMAGE" >/dev/null
 for _ in $(seq 1 100); do
     if docker logs "$NAME" 2>&1 | grep -q "listening on :9000"; then
