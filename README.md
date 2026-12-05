@@ -231,14 +231,30 @@ let call = GrpcCall(method, message).concealed("authorization", SecretBytes("Bea
   it back: when the host discards the result, the SDK's `Taken` puts the message back at the
   front of the stream, and when the result reached `GrpcStream` but not its caller, the stream's
   `seen` confirmation hands it out again. `GrpcStream.retaken()` counts both.
-- **Known issue (Okkama 0.7.3 host).** A `Within` or `Before` limit that passes in the same
-  millisecond as a message arrives can still lose that message: the cancelled `next()` finishes
-  with the message, and `Within` throws `TimedOut` and discards it. Measured with limits of 1 to
-  3 ms against a tick every millisecond: 6 messages of 12 000, while 2 470 limits passed. Neither the SDK nor this
-  package can see it; it was reported to Okkama from Okkama-lang/okkama#1283, and
-  `tests/cancel-race.ok` reproduces it. Plain cancellation of a waiting `next()` (no message
-  arriving at that moment), deadlines and `GrpcStream.cancel()` are not affected. Where every
-  message matters, bound the whole stream with `GrpcCall.limited` instead of each `next()`.
+- **Bounding one `next()` with `Within` or `Before`: keep the origin.** A limit can pass just
+  after `next()`'s last `await` finished. `next()` then still produces its message, and `Within`
+  throws `TimedOut` while the message sits in the origin future (Okkama's current contract,
+  Okkama-lang/okkama#1335). Keep the future and await it after `TimedOut`: it gives the message,
+  or throws `Cancelled` when `next()` was really stopped, and then the message comes with the
+  following `next()`. This is right whichever way #1335 is decided.
+
+  ```okkama,ignore
+  let origin = stream.next();
+  let tick = try {
+      await Within(origin: origin, limit: limit, clock: clock).outcome();
+  }
+  catch failure is TimedOut {
+      // The message of a next() that had already finished, or Cancelled: nothing was
+      // taken this time, and a message it had taken comes with the following next().
+      await origin;
+  };
+  ```
+
+  `tests/cancel-race.ok` reads streams this way with limits of 1 to 3 ms against a tick every
+  millisecond and checks every tick arrives once, in order (in CI). Measured: 0 of 12 000 ticks
+  lost, 2 099 limits passed, 13 of them after `next()` had finished. Without keeping the origin,
+  6 of 12 000 were lost. Deadlines (`GrpcCall.limited`), task cancellation of a waiting
+  `next()` and `GrpcStream.cancel()` need nothing extra.
 - **Streams and memory.** A stream holds at most `GrpcOptions.stream_buffer` received messages
   (16 by default), plus the one handed out last until the following `next()` confirms it, each
   at most `max_message_bytes` (4 MiB). A reader that falls behind stops
@@ -273,7 +289,7 @@ cargo test --locked --manifest-path core/Cargo.toml --test interop
 okkama run -t src/proto.ok && okkama run -t src/grpc.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/live.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/interop.ok
-okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/cancel-race.ok  # known host issue
+okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/cancel-race.ok
 ```
 
 Building `native/` needs the packed SDK: copy `/PATH/TO/sdk/config.toml` from
@@ -289,10 +305,10 @@ independent test server generated from `tests/proto/echo.proto` (with protox, no
 | Okkama modules | released Okkama 0.7.3 (sha256 pinned): `okkama fmt --check`, `lint`, `check`, module tests, README examples compiled in an independent Blade project |
 | Rust core | rustfmt, clippy, unit tests, live tests against the test server, interop tests against grpcbin (grpc-go) |
 | Where the Rust SDK comes from | picks the SDK: the pinned candidate `OKKAMA_SDK_COMMIT` (or the `sdk_candidate` input of a manual run), else crates.io |
-| Native library, Okkama end to end, Blade smoke (Linux x86_64) | packs the SDK candidate with Okkama's `tools/sdk/check.py` packaging and checks the `.crate` sha256; clippy of `native/`; both README examples through `blade sync`/`build`/`run` in an independent project with empty `HOME` and `CARGO_HOME`, output compared, `--no-native` refused; the library's exports against `src/native.ok`; `tests/live.ok` and `tests/interop.ok` through the library Blade built, plain and with `OKKAMA_EXT_CHECK=1` |
+| Native library, Okkama end to end, Blade smoke (Linux x86_64) | packs the SDK candidate with Okkama's `tools/sdk/check.py` packaging and checks the `.crate` sha256; clippy of `native/`; both README examples through `blade sync`/`build`/`run` in an independent project with empty `HOME` and `CARGO_HOME`, output compared, `--no-native` refused; the library's exports against `src/native.ok`; `tests/live.ok`, `tests/interop.ok` and `tests/cancel-race.ok` through the library Blade built, plain and with `OKKAMA_EXT_CHECK=1` |
 
 With no candidate and no SDK on crates.io the native job fails with `BLOCKED` instead of
-skipping. `tests/cancel-race.ok` is not run in CI (see the known issue above).
+skipping.
 
 ## License
 

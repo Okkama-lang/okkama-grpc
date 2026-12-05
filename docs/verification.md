@@ -28,15 +28,20 @@ What the SDK changes are used for:
 - **`#[state(bytes = held)]` (#1301)** on `Reply`: the message, status details and metadata.
 - Macros by full path, no `okk_*` re-export: no change needed.
 
-Found (reported to Okkama for milestone #36, not fixed here):
+Found, and settled as a contract question (Okkama-lang/okkama#1335, a decision for the Okkama
+owner):
 
-- With `Within` around the Okkama wrapper `GrpcStream.next()` instead of the native call, ticks
-  are lost although the native layer gives them back: a thin one-await wrapper without `seen`
-  lost about one tick per two streams of 300; with `seen` (kept for this reason) 6 of 12 000
-  ticks were lost while 2 470 limits passed. The cancelled wrapper frame finishes with the value
-  and `Within` discards it. A pure Okkama program shows the same thing without any extension: an
-  origin that waits 2 ms under a 1 ms limit finished its work in about 990 of 1 000 timeouts,
-  and each value was discarded. `tests/cancel-race.ok` reproduces the loss; it is not in CI.
+- With `Within` around `GrpcStream.next()` (an Okkama frame over the native call), a limit can
+  pass after the frame's last `await` finished. The frame then produces its message and `Within`
+  throws `TimedOut`; the message stays in the origin future. A caller that does not keep the
+  origin loses it: 6 of 12 000 ticks with limits of 1 to 3 ms (2 470 limits passed). The same
+  without any extension: an origin that waits 2 ms under a 1 ms limit produced its value in
+  about 990 of 1 000 timeouts.
+- The package's answer, right whichever way #1335 is decided: keep the origin and await it
+  after `TimedOut` (README). `tests/cancel-race.ok` reads streams that way, in CI: on macOS
+  arm64 0 of 12 000 ticks lost in 40 streams (2 099 limits passed, 13 of them after `next()`
+  had finished, 1 631 messages retaken through `Taken` or `seen`), then 15 runs of the test
+  (75 streams) and one with `OKKAMA_EXT_CHECK=1`, all passing.
 
 Linux x86_64: CI [run 47497967388](https://github.com/Okkama-lang/okkama-grpc/actions/runs/47497967388) on commit 4f85209, GitHub `ubuntu-24.04` runner (native x86_64, no
 emulation), Rust 1.97.1.
@@ -50,8 +55,12 @@ emulation), Rust 1.97.1.
 | `okkama ext declare` of the library Blade built | matches `src/native.ok` (22 functions, 3 native objects) | matches; ELF 64-bit x86-64 |
 | `tests/live.ok` through that library, plain and `OKKAMA_EXT_CHECK=1` | 14/14, 14/14 | pass, pass |
 | `tests/interop.ok` (grpcbin), plain and `OKKAMA_EXT_CHECK=1` | 5/5, 5/5 (amd64 under emulation) | pass, pass (native) |
+| `tests/cancel-race.ok` (keep-the-origin pattern), plain and `OKKAMA_EXT_CHECK=1` | 15/15 runs, pass | see the run below |
 | `okkama fmt --check`, `lint` (no errors or warnings), `check`; `src/grpc.ok` and `src/proto.ok` module tests | pass | pass |
 | core: rustfmt, clippy, unit tests, `--test live` 14/14, `--test interop` 2/2 | unit tests of stream and channel, live, interop | all |
+
+Targets: Linux x86_64 (GitHub runner, native) and macOS arm64 (local). Linux arm64 and macOS
+x86_64 were not run for 0.7.4; the ticket does not require them.
 
 ## 0.1.0 on SDK d79ec7cc4 and Okkama 0.7.2 (2026-12-04)
 

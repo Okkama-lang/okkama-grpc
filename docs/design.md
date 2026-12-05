@@ -108,19 +108,33 @@ its own remedy:
    `next` returns `Taken<Option<Reply>>` (#1290): when the result is not published, the SDK
    calls the give-back with the message, which puts it back at the front of the queue, before
    the cancelled future settles. Counted by `stream_returned`.
-2. **The result reached the wrapper frame but not its caller.** On Okkama 0.7.3 a message can be
-   published to a `GrpcStream.next()` frame whose caller is being cancelled; the frame may or
-   may not get to record it. So `next(seen)` also passes `seen`, the sequence number of the last
+2. **The result reached the wrapper frame but not its caller.** A message can be published to a
+   `GrpcStream.next()` frame whose caller is being cancelled; the frame may or may not get to
+   record it before it stops. So `next(seen)` also passes `seen`, the sequence number of the last
    message the wrapper received: the message handed out last stays held, unconfirmed, until a
    later call confirms it, and a `seen` older than it hands it out again. Counted by
    `stream_repeated`. (This is the okkama-kafka pattern; `Taken` alone was meant to make it
    unnecessary.)
 
-What neither can see: the frame did record the message and returned it, and `Within`, whose time
-had won, discards the returned value. That is a host matter, reported from this package
-(Okkama-lang/okkama#1283) with `tests/cancel-race.ok` as the reproduction: 6 ticks lost of 12 000
-with `Within` limits of 1 to 3 ms around each `next()`. The native layer alone, with `Within`
-directly around the native `next`, lost nothing (tests/live.ok checks it on every run).
+A third case is the caller's: the limit passes after `next()`'s last `await` finished. The
+cancellation request then waits for a next `await` that never comes, `next()` produces the
+message, and `Within` throws `TimedOut`; the message is in the origin future, not lost
+(Okkama's current contract, Okkama-lang/okkama#1335, a decision for the Okkama owner). Two
+patterns are right whatever that decision is:
+
+1. Put the native call itself under `Within` and parse outside. An unpublished native result is
+   protected by #1302 and `Taken`. But that means handing callers `grpc/native` values instead
+   of `GrpcStream.next()`.
+2. Keep the origin future and `await` it after `TimedOut`: it gives the message, or throws
+   `Cancelled` when `next()` was stopped, and then `Taken` or `seen` has the message for the
+   following `next()`.
+
+The package takes 2: it works with `GrpcStream.next()` as it is, needs no second API, and stays
+correct if #1335 makes the value win (then the `catch` is never reached). README shows it and
+`tests/cancel-race.ok` checks it in CI: 0 of 12 000 ticks lost with `Within` limits of 1 to
+3 ms around each `next()`, where 13 limits passed after `next()` had finished; without keeping
+the origin, 6 of 12 000 were lost. With `Within` directly around the native `next` (pattern 1),
+nothing was lost either (tests/live.ok).
 
 The queue's bound counts queued messages; the unconfirmed one is held besides them, so a stream
 holds at most `stream_buffer + 1` messages.
