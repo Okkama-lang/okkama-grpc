@@ -6,12 +6,11 @@ use crate::options::ChannelOptions;
 use crate::runtime::{Worker, runtime};
 use crate::status::{Outcome, StatusInfo};
 use crate::stream::Stream;
-use crate::wait::{SLICE, Stop};
+use crate::wait::block;
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use std::future::Future;
 use std::sync::Mutex;
-use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 use tokio::time::Instant;
 use tonic::Request;
@@ -131,12 +130,12 @@ impl Channel {
     }
 
     /// Makes a unary call and waits for its reply. A status other than OK is
-    /// a reply, not a failure. When stop says so, the call is cancelled
-    /// (RST_STREAM to the server) and this returns `cancelled`.
-    pub fn unary(&self, call: &Call, stop: Stop<'_>) -> Result<Reply, Failure> {
+    /// a reply, not a failure. When `abandoned` resolves first (the caller
+    /// gave up), the call is cancelled (RST_STREAM to the server) and this
+    /// returns `cancelled`.
+    pub fn unary(&self, call: &Call, abandoned: impl Future<Output = ()>) -> Result<Reply, Failure> {
         let mut grpc = self.grpc()?;
         let (request, path, deadline) = call.prepare()?;
-        let (sender, receiver) = sync_channel(1);
         let task = runtime().spawn(async move {
             let _worker = Worker::new();
             let result = within(deadline, async {
@@ -144,7 +143,7 @@ impl Channel {
                 grpc.unary(request, path, RawCodec).await
             })
             .await;
-            let reply = match result {
+            match result {
                 None => Reply { message: None, status: StatusInfo::deadline_exceeded(), metadata: Metadata::default() },
                 Some(Ok(response)) => {
                     let metadata = Metadata::from_map(response.metadata());
@@ -154,32 +153,30 @@ impl Channel {
                     let status = StatusInfo::from_tonic(&status, deadline);
                     Reply { message: None, metadata: status.metadata.clone(), status }
                 }
-            };
-            let _ = sender.send(reply);
+            }
         });
-        loop {
-            match receiver.recv_timeout(SLICE) {
-                Ok(reply) => return Ok(reply),
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Ok(Reply {
-                        message: None,
-                        status: StatusInfo::local(Code::Internal, "the call's task failed", Outcome::Unknown),
-                        metadata: Metadata::default(),
-                    });
-                }
-                Err(RecvTimeoutError::Timeout) if stop() => {
-                    task.abort();
-                    return Err(Failure::cancelled());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
+        let abort = task.abort_handle();
+        match block(task, abandoned) {
+            Some(Ok(reply)) => Ok(reply),
+            // The task panicked (tonic can, on a malformed status header).
+            Some(Err(_)) => Ok(Reply {
+                message: None,
+                status: StatusInfo::local(Code::Internal, "the call's task failed", Outcome::Unknown),
+                metadata: Metadata::default(),
+            }),
+            None => {
+                abort.abort();
+                Err(Failure::cancelled())
             }
         }
     }
 
     /// Opens a server stream and waits for the response headers (or the
     /// status, when the server answers without messages).
-    pub fn open(&self, call: &Call, stop: Stop<'_>) -> Result<Stream, Failure> {
-        Stream::open(self, call, stop)
+    /// When `abandoned` resolves first, the stream is cancelled and this
+    /// returns `cancelled`.
+    pub fn open(&self, call: &Call, abandoned: impl Future<Output = ()>) -> Result<Stream, Failure> {
+        Stream::open(self, call, abandoned)
     }
 }
 
@@ -206,7 +203,21 @@ mod tests {
         let channel = Channel::new(&ChannelOptions::new("http://127.0.0.1:9")).unwrap();
         channel.close();
         assert!(channel.closed());
-        let failure = channel.unary(&Call::new("/a.B/C", Bytes::new()), &crate::wait::never).unwrap_err();
+        let failure = channel.unary(&Call::new("/a.B/C", Bytes::new()), crate::wait::never()).unwrap_err();
         assert_eq!(failure, Failure::closed());
+    }
+
+    #[test]
+    fn a_caller_that_gives_up_cancels_a_waiting_call() {
+        // A server that accepts the connection and never answers: the call waits until the caller gives up.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let channel = Channel::new(&ChannelOptions::new(format!("http://{}", silent.local_addr().unwrap()))).unwrap();
+        let start = std::time::Instant::now();
+        let gives_up = async { tokio::time::sleep(Duration::from_millis(50)).await };
+        let failure = channel.unary(&Call::new("/a.B/C", Bytes::new()), gives_up).unwrap_err();
+        assert_eq!(failure, Failure::cancelled());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        let stream = channel.open(&Call::new("/a.B/C", Bytes::new()), async {}).unwrap_err();
+        assert_eq!(stream, Failure::cancelled());
     }
 }

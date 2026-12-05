@@ -6,7 +6,7 @@
 //! ../.test/certs); the TLS tests fail, not skip, without it.
 
 use bytes::Bytes;
-use grpc_core::{Call, Channel, ChannelOptions, Item, Outcome, Stream, Tls, runtime};
+use grpc_core::{Call, Channel, ChannelOptions, Item, Outcome, Stream, Tls, never, runtime};
 use grpc_testserver::proto::{
     CountRequest, FailRequest, Inner, SayReply, SayRequest, SleepRequest, StatsReply, StatsRequest, Tick,
 };
@@ -81,12 +81,13 @@ fn call(method: &str, message: impl Message) -> Call {
     Call::new(format!("{ECHO}{method}"), message.encode_to_vec())
 }
 
-fn never() -> bool {
-    false
+/// A caller that gives up after `ms`.
+async fn after(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
 fn unary(channel: &Channel, call: &Call) -> grpc_core::Reply {
-    channel.unary(call, &never).unwrap()
+    channel.unary(call, never()).unwrap()
 }
 
 fn decode<M: Message + Default>(reply: &grpc_core::Reply) -> M {
@@ -108,10 +109,9 @@ fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 fn read_all(stream: &Stream) -> (Vec<Bytes>, grpc_core::StatusInfo) {
-    let mut seen = 0;
-    let mut messages = Vec::new();
+    let (mut messages, mut seen) = (Vec::new(), 0);
     loop {
-        match stream.next(seen, Duration::from_secs(10), &never).expect("an item within 10 s") {
+        match stream.take(seen, Duration::from_secs(10), never()).expect("an item within 10 s") {
             Item::Message { sequence, body } => {
                 seen = sequence;
                 messages.push(body);
@@ -196,8 +196,8 @@ fn a_stopped_unary_call_is_cancelled_on_the_server() {
     let _guard = alone();
     let channel = plain();
     let start = Instant::now();
-    let stop = || start.elapsed() > Duration::from_millis(150);
-    let failure = channel.unary(&call("Sleep", SleepRequest { delay_ms: 10_000, tag: "unary-stop".into() }), &stop);
+    let failure =
+        channel.unary(&call("Sleep", SleepRequest { delay_ms: 10_000, tag: "unary-stop".into() }), after(150));
     assert_eq!(failure.unwrap_err().kind, "cancelled");
     assert!(start.elapsed() < Duration::from_millis(1000));
     eventually("the server saw the cancellation", || stats(&channel, "unary-stop").cancelled == 1);
@@ -212,7 +212,7 @@ fn a_server_stream_delivers_every_message_then_its_status() {
     let _guard = shared();
     let channel = plain();
     let stream = channel
-        .open(&call("Count", CountRequest { count: 200, size: 10, tag: "all".into(), ..Default::default() }), &never)
+        .open(&call("Count", CountRequest { count: 200, size: 10, tag: "all".into(), ..Default::default() }), never())
         .unwrap();
     assert_eq!(stream.headers().get("x-served-by"), Some(b"okkama-grpc-testserver".as_slice()));
     let (messages, status) = read_all(&stream);
@@ -227,14 +227,14 @@ fn a_server_stream_delivers_every_message_then_its_status() {
                 "Count",
                 CountRequest { count: 3, final_code: 9, final_message: "stop".into(), ..Default::default() },
             ),
-            &never,
+            never(),
         )
         .unwrap();
     let (messages, status) = read_all(&failing);
     assert_eq!((messages.len(), status.code, status.message.as_str()), (3, 9, "stop"));
 
     let refused =
-        channel.open(&call("Count", CountRequest { count: 1, size: -1, ..Default::default() }), &never).unwrap();
+        channel.open(&call("Count", CountRequest { count: 1, size: -1, ..Default::default() }), never()).unwrap();
     let (messages, status) = read_all(&refused);
     assert_eq!((messages.len(), status.code, status.outcome), (0, Code::InvalidArgument as i32, Outcome::Answered));
 }
@@ -250,12 +250,11 @@ fn a_slow_reader_holds_the_server_back_and_cancel_cleans_up() {
     let stream = channel
         .open(
             &call("Count", CountRequest { count: 100_000, size: 1024, tag: tag.into(), ..Default::default() }),
-            &never,
+            never(),
         )
         .unwrap();
-    let mut seen = 0;
-    for _ in 0..3 {
-        seen = stream.next(seen, Duration::from_secs(5), &never).unwrap().sequence();
+    for seen in 0..3 {
+        stream.take(seen, Duration::from_secs(5), never()).unwrap();
     }
     std::thread::sleep(Duration::from_millis(300));
     let plateau = stats(&channel, tag).produced;
@@ -284,10 +283,10 @@ fn dropping_a_stream_cancels_it() {
     let stream = channel
         .open(
             &call("Count", CountRequest { count: 1000, interval_ms: 20, tag: "drop".into(), ..Default::default() }),
-            &never,
+            never(),
         )
         .unwrap();
-    stream.next(0, Duration::from_secs(5), &never).unwrap();
+    stream.take(0, Duration::from_secs(5), never()).unwrap();
     drop(stream);
     eventually("the server saw the stream cancelled", || stats(&channel, "drop").cancelled == 1);
     eventually("no worker left", || runtime::workers() == 0);
@@ -305,7 +304,7 @@ fn a_stream_deadline_ends_it_on_both_sides() {
                 CountRequest { count: 1000, interval_ms: 20, tag: "stream-deadline".into(), ..Default::default() },
             )
             .deadline(Duration::from_millis(300)),
-            &never,
+            never(),
         )
         .unwrap();
     let (messages, status) = read_all(&stream);
@@ -316,21 +315,64 @@ fn a_stream_deadline_ends_it_on_both_sides() {
 }
 
 #[test]
-fn a_waiting_next_gives_up_when_stopped_and_loses_nothing() {
+fn a_waiting_take_gives_up_when_abandoned_and_loses_nothing() {
     let _guard = shared();
     let channel = plain();
     let stream = channel
-        .open(&call("Count", CountRequest { count: 2, interval_ms: 600, ..Default::default() }), &never)
+        .open(&call("Count", CountRequest { count: 2, interval_ms: 600, ..Default::default() }), never())
         .unwrap();
-    let first = stream.next(0, Duration::from_secs(5), &never).unwrap();
+    let first = stream.take(0, Duration::from_secs(5), never()).unwrap();
     let start = Instant::now();
-    let stop = || start.elapsed() > Duration::from_millis(100);
-    assert_eq!(stream.next(first.sequence(), Duration::from_secs(5), &stop), None);
+    assert_eq!(stream.take(1, Duration::from_secs(5), after(100)), None);
     assert!(start.elapsed() < Duration::from_millis(500));
-    let second = stream.next(first.sequence(), Duration::from_secs(5), &never).unwrap();
-    assert_eq!(second.sequence(), 2);
-    // Handed out but never confirmed: it comes again.
-    assert_eq!(stream.next(first.sequence(), Duration::from_secs(5), &never).unwrap(), second);
+    let second = stream.take(1, Duration::from_secs(5), never()).unwrap();
+    assert_eq!((first.sequence(), second.sequence()), (1, 2));
+    // Taken, but the host never delivered it: given back, it is taken again.
+    stream.give_back(second.clone());
+    assert_eq!(stream.take(1, Duration::from_secs(5), never()).unwrap(), second);
+    // Delivered, but the reader never saw it: its seen is still 1.
+    assert_eq!(stream.take(1, Duration::from_secs(5), never()).unwrap(), second);
+    assert!(matches!(stream.take(2, Duration::from_secs(5), never()), Some(Item::End { .. })));
+    assert_eq!((stream.returned(), stream.repeated()), (1, 1));
+}
+
+/// Takes that give up at limits of 0 to 2 ms while ticks arrive about every
+/// millisecond, with every fourth message given back as if the host had
+/// discarded it and every seventh never seen by the reader: every tick
+/// arrives once, in order, and the server finishes the stream.
+#[test]
+fn abandoned_takes_in_the_middle_of_a_stream_lose_nothing() {
+    let _guard = shared();
+    let channel = plain();
+    let stream = channel
+        .open(
+            &call(
+                "Count",
+                CountRequest { count: 300, size: 16, interval_ms: 1, tag: "midway".into(), ..Default::default() },
+            ),
+            never(),
+        )
+        .unwrap();
+    let (mut indexes, mut seen, mut abandoned) = (Vec::new(), 0, 0);
+    for round in 0u64.. {
+        match stream.take(seen, Duration::from_secs(10), after(round % 3)) {
+            Some(message @ Item::Message { .. }) if round % 4 == 0 => stream.give_back(message),
+            Some(Item::Message { .. }) if round % 7 == 0 => {}
+            Some(Item::Message { sequence, body }) => {
+                seen = sequence;
+                indexes.push(Tick::decode(body).unwrap().index);
+            }
+            Some(Item::End { status, .. }) => {
+                assert_eq!(status.code, 0, "{status:?}");
+                break;
+            }
+            None => abandoned += 1,
+        }
+    }
+    assert_eq!(indexes, (0..300).collect::<Vec<_>>());
+    let (returned, repeated) = (stream.returned(), stream.repeated());
+    assert!(abandoned > 0 && returned > 0 && repeated > 0, "{abandoned} {returned} {repeated}");
+    eventually("the server completed the stream", || stats(&channel, "midway").completed == 1);
 }
 
 #[test]
@@ -339,7 +381,7 @@ fn an_unreachable_server_was_not_sent_to() {
     let channel = Channel::new(&ChannelOptions::new("http://127.0.0.1:1")).unwrap();
     let reply = unary(&channel, &call("Say", SayRequest::default()));
     assert_eq!((reply.status.code, reply.status.outcome), (Code::Unavailable as i32, Outcome::NotSent));
-    let stream = channel.open(&call("Count", CountRequest::default()), &never).unwrap();
+    let stream = channel.open(&call("Count", CountRequest::default()), never()).unwrap();
     let (_, status) = read_all(&stream);
     assert_eq!((status.code, status.outcome), (Code::Unavailable as i32, Outcome::NotSent));
 }
@@ -351,7 +393,7 @@ fn a_message_over_the_limit_is_refused() {
     options.max_message_bytes = 64 * 1024;
     let channel = Channel::new(&options).unwrap();
     let stream =
-        channel.open(&call("Count", CountRequest { count: 1, size: 100_000, ..Default::default() }), &never).unwrap();
+        channel.open(&call("Count", CountRequest { count: 1, size: 100_000, ..Default::default() }), never()).unwrap();
     let (messages, status) = read_all(&stream);
     assert!(messages.is_empty());
     assert!([Code::OutOfRange as i32, Code::ResourceExhausted as i32].contains(&status.code), "{status:?}");
@@ -413,7 +455,7 @@ fn many_threads_share_one_channel() {
                 let channel = &channel;
                 scope.spawn(move || {
                     let stream = channel
-                        .open(&call("Count", CountRequest { count: 50, size: 100, ..Default::default() }), &never)
+                        .open(&call("Count", CountRequest { count: 50, size: 100, ..Default::default() }), never())
                         .unwrap();
                     let (messages, status) = read_all(&stream);
                     assert_eq!((messages.len(), status.code), (50, 0));

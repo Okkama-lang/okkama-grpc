@@ -52,8 +52,10 @@ native async open(
     deadline_ms is int
 ) is Stream;
 
-// The next item within wait_ms, or none; an item newer than seen that was handed out before
-// comes again. After the last message comes the end, on every call.
+// Takes the next item within wait_ms, or none. seen is the sequence of the last message the
+// caller received: it confirms the message handed out last, or has it handed out again. A
+// message whose result was discarded after a cancellation goes back and comes with the next
+// call. After the last message comes the end, on every call.
 native async next(stream is Stream, seen is int, wait_ms is int) is Maybe<Reply>;
 
 // Response header names, in order.
@@ -64,6 +66,12 @@ native stream_header_values(stream is Stream) is @@byte;
 
 // Messages the stream holds now.
 native stream_buffered(stream is Stream) is int;
+
+// Messages given back so far: taken by a next whose result was discarded, returned by the next.
+native stream_returned(stream is Stream) is int;
+
+// Messages handed out again so far: delivered, but seen showed the caller never received them.
+native stream_repeated(stream is Stream) is int;
 
 // Cancels the call (RST_STREAM to the server); the stream ends with CANCELLED.
 native cancel_stream(stream is Stream) is void;

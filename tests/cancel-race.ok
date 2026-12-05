@@ -1,0 +1,87 @@
+module grpc/cancel_race;
+
+// A stress check of GrpcStream.next() under Within limits of 1 to 3 ms in the
+// middle of a stream, against the test server (scripts/testserver-up.sh):
+//
+//     okkama run -t --ext path/to/libokkama_grpc.dylib tests/cancel-race.ok
+//
+// Intended behaviour: every tick arrives once, in order. On Okkama 0.7.3 it
+// fails now and then (6 ticks lost of 12 000 in one measurement), and it is
+// not part of CI. The loss is on the host: when a Within limit passes just as
+// the native next() publishes a message, the cancelled GrpcStream.next()
+// frame still runs to its end, and Within discards the value it returns. The
+// SDK's Taken cannot see it (the value was published) and the stream's seen
+// confirmation cannot either (the frame did receive it). The native layer
+// alone loses nothing: see the Taken test in tests/live.ok. Reported from
+// Okkama-lang/okkama#1283; see README, "Guarantees and limits".
+
+import "../src/grpc" take GrpcTarget, GrpcCall, GrpcStream;
+import "../src/proto" take ProtoWriter, ProtoMessage;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+
+// Reads a stream with next() bounded by Within limits of 1 to 3 ms, while
+// the server sends a tick about every millisecond: many limits pass while a
+// next() waits, some just as it took a message.
+hidden object Hurried {
+    has stream is GrpcStream;
+    has clock is SystemClock;
+
+    Hurried(:stream, :clock);
+
+    // The tick indexes received, in order, and how many limits passed.
+    async read() is @int {
+        let found is @int = [];
+        let all = Atomic(found);
+        let round = Atomic(0);
+        let timeouts = Atomic(0);
+        loop {
+            round.replace(round.value() + 1);
+            let limit = Duration(seconds: rat(1 + round.value() % 3, 1000));
+            let index = try {
+                match await Within(origin: stream.next(), limit: limit, clock: clock).outcome() {
+                    case Maybe.some(tick): ProtoMessage(tick).int(1);
+                    case Maybe.none: -1;
+                }
+            }
+            catch failure is TimedOut {
+                -2;
+            };
+            last if index == -1;
+            if index == -2 {
+                timeouts.replace(timeouts.value() + 1);
+            }
+            else {
+                all.replace(all.value() + [index]);
+            }
+        }
+        [timeouts.value()] + all.value();
+    }
+}
+
+async test "Within in the middle of a stream loses no message" {
+    let address = Environment().maybe("GRPC_TEST_PLAIN").text() else "127.0.0.1:50061";
+    let channel = await GrpcTarget("http://" + address).channel();
+    let timeouts = Atomic(0);
+    let retaken = Atomic(0);
+    for 0..5 -> attempt {
+        let stream = await channel.stream(
+            GrpcCall(
+                "/okkama.grpc.test.v1.Echo/Count",
+                ProtoWriter().int(1, 300).int(2, 16).int(3, 1)
+            )
+        );
+        let read = await Hurried(stream: stream, clock: SystemClock()).read();
+        test.is(read.slice(1, read.size()), (0..300).map() -> n {
+            n;
+        });
+        test.ok((stream.status() else panic "no status").ok());
+        timeouts.replace(timeouts.value() + read[0]);
+        retaken.replace(retaken.value() + stream.retaken());
+    }
+    test.ok(timeouts.value() > 0);
+    test.ok(retaken.value() > 0);
+}

@@ -4,13 +4,22 @@
 //! code `invalid_options` or `closed`).
 //!
 //! Everything that waits is `#[native(blocking)]` with a trailing
-//! `cancel: &Cancel`: an Okkama cancellation or `Within` limit releases the
-//! caller within one 10 ms slice (docs/extensions.md, #1257) and cancels the
-//! call on the server. Calls run on the core's own Tokio runtime; no thread
-//! that reads the flag outlives a call.
+//! `cancel: &Cancel` and races `cancel.wait()` against the call: the SDK's
+//! cancellation watcher (#1289) wakes it within about 2 ms of an Okkama
+//! cancellation or `Within` limit, and the call is cancelled on the server.
+//! Calls run on the core's own Tokio runtime; the wait is `block_on` on the
+//! host's pool thread, so no thread outlives a call.
+//!
+//! `next` takes a message off the stream's queue and returns it as a
+//! `Taken` (#1290): when the host discards the result (the caller was
+//! cancelled as the message arrived), the SDK gives it back to the front of
+//! the queue, so the following `next` returns it. The Okkama wrapper also
+//! passes `seen`, the last sequence number it received: Okkama 0.7.3 can
+//! publish a result to a frame that is then cancelled before it resumes,
+//! and the message is handed out again when `seen` shows it never arrived.
 
 use grpc_core::{Call, ChannelOptions, Item, Outcome, StatusInfo, Tls};
-use okkama_ext::{Cancel, Failure, Shared, extension, native, state};
+use okkama_ext::{Cancel, Failure, Shared, Taken, extension, native, state};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -23,12 +32,37 @@ struct Channel(grpc_core::Channel);
 struct Stream(grpc_core::Stream);
 
 /// A unary call's reply, or one stream item (a message or the end).
-#[state]
+#[state(bytes = held)]
 struct Reply {
     sequence: u64,
     message: Option<bytes::Bytes>,
     status: Option<StatusInfo>,
     metadata: grpc_core::Metadata,
+}
+
+impl Reply {
+    fn item(item: Item) -> Self {
+        match item {
+            Item::Message { sequence, body } => {
+                Reply { sequence, message: Some(body), status: None, metadata: grpc_core::Metadata::default() }
+            }
+            Item::End { sequence, status } => {
+                Reply { sequence, message: None, metadata: status.metadata.clone(), status: Some(status) }
+            }
+        }
+    }
+
+    /// The native memory the reply keeps (#1301): message, status details and metadata.
+    fn held(&self) -> usize {
+        let metadata = |metadata: &grpc_core::Metadata| {
+            metadata.entries.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>()
+        };
+        let status = self
+            .status
+            .as_ref()
+            .map_or(0, |status| status.message.len() + status.details.len() + metadata(&status.metadata));
+        self.message.as_ref().map_or(0, bytes::Bytes::len) + status + metadata(&self.metadata)
+    }
 }
 
 fn fail(failure: grpc_core::Failure) -> Failure {
@@ -160,8 +194,7 @@ fn unary(
     cancel: &Cancel,
 ) -> Result<Reply, Failure> {
     let call = call(method, message, names, values, sensitive, deadline_ms)?;
-    let stop = || cancel.requested();
-    let reply = channel.0.unary(&call, &stop).map_err(fail)?;
+    let reply = channel.0.unary(&call, cancel.wait()).map_err(fail)?;
     Ok(Reply { sequence: 0, message: reply.message, status: Some(reply.status), metadata: reply.metadata })
 }
 
@@ -180,30 +213,42 @@ fn open(
     cancel: &Cancel,
 ) -> Result<Stream, Failure> {
     let call = call(method, message, names, values, sensitive, deadline_ms)?;
-    let stop = || cancel.requested();
-    channel.0.open(&call, &stop).map(Stream).map_err(fail)
+    channel.0.open(&call, cancel.wait()).map(Stream).map_err(fail)
 }
 
-/// The next item within wait_ms, or none. seen is the sequence of the last
-/// item the caller received: a later one handed out before (to a call that
-/// was cancelled) comes again. After the last message comes the end, again
-/// on every call.
+/// Takes the next item within wait_ms, or none. seen is the sequence of the
+/// last message the caller received: it confirms the message handed out
+/// last, or has it handed out again. A message the host discards after a
+/// cancellation goes back to the front of the queue. After the last message
+/// comes the end, again on every call.
 #[native(blocking)]
-fn next(stream: Shared<Stream>, seen: i64, wait_ms: i64, cancel: &Cancel) -> Result<Option<Reply>, Failure> {
+fn next(stream: Shared<Stream>, seen: i64, wait_ms: i64, cancel: &Cancel) -> Result<Taken<Option<Reply>>, Failure> {
     let seen = u64::try_from(seen).map_err(|_| invalid("seen must not be negative"))?;
     let wait = match wait_ms {
         1..=86_400_000 => Duration::from_millis(wait_ms as u64),
         _ => return Err(invalid("wait must be 1..86400000 ms")),
     };
-    let stop = || cancel.requested();
-    Ok(stream.0.next(seen, wait, &stop).map(|item| match item {
-        Item::Message { sequence, body } => {
-            Reply { sequence, message: Some(body), status: None, metadata: grpc_core::Metadata::default() }
-        }
-        Item::End { sequence, status } => {
-            Reply { sequence, message: None, metadata: status.metadata.clone(), status: Some(status) }
+    let reply = stream.0.take(seen, wait, cancel.wait()).map(Reply::item);
+    let source = stream.clone();
+    Ok(Taken::new(reply, move |reply| {
+        if let Some(Reply { sequence, message: Some(body), .. }) = reply {
+            source.0.give_back(Item::Message { sequence, body });
         }
     }))
+}
+
+/// Messages given back to the stream so far: taken by a next whose result
+/// the host discarded, and returned by the following one.
+#[native]
+fn stream_returned(stream: &Stream) -> i64 {
+    i64::try_from(stream.0.returned()).unwrap_or(i64::MAX)
+}
+
+/// Messages handed out again so far: delivered, but the caller's seen
+/// showed that it never received them.
+#[native]
+fn stream_repeated(stream: &Stream) -> i64 {
+    i64::try_from(stream.0.repeated()).unwrap_or(i64::MAX)
 }
 
 /// Response header names, in order.
@@ -316,6 +361,8 @@ extension!(
         stream_header_names,
         stream_header_values,
         stream_buffered,
+        stream_returned,
+        stream_repeated,
         cancel_stream,
         release_stream,
         reply_numbers,

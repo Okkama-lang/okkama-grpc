@@ -846,6 +846,14 @@ object GrpcStream {
         wire.stream_buffered(state);
     }
 
+    // How often a cancelled next() had taken a message that then came with
+    // the following next(): given back after the host discarded it, or
+    // handed out again because this stream never received it. Nothing is
+    // lost either way; this counts how often it happened.
+    retaken() is int {
+        wire.stream_returned(state) + wire.stream_repeated(state);
+    }
+
     // Cancels the call: the server sees it cancelled (RST_STREAM), queued
     // messages are dropped, and next() throws GrpcError.status with
     // cancelled. Does nothing after the end.

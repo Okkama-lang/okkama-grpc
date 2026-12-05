@@ -11,7 +11,7 @@ name = "grpc_core"
 
 [dependencies]
 tonic = { version = "=0.14.9", default-features = false, features = ["channel", "tls-ring", "tls-native-roots"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync", "macros"] }
 bytes = "1"
 http = "1"
 
