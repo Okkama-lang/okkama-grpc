@@ -1,5 +1,35 @@
 # Verification record
 
+## CANDIDATE run: SDK release/074 at 183536218, crates with LICENSE (2026-12-05)
+
+A candidate run, not the release: the SDK of Okkama `release/074` at
+183536218c4974dbe638a881cd6d367ef29e029f, whose `.crate` files carry a byte copy of the project
+LICENSE (Okkama-lang/okkama#1238). The SDK's code is the same as at 9b0bcf240 below; only the
+archives changed. Before the release, only what gets a different input build or archive, or was
+not checked on the final host, needs to be repeated.
+
+| | |
+|---|---|
+| SDK | `release/074` 183536218c4974dbe638a881cd6d367ef29e029f, packed with the `package()` stage of its `tools/sdk/check.py` (`scripts/sdk-candidate.sh`) |
+| `okkama-ext-0.1.0.crate` | sha256 `be7ae499fa33d0f86a050ad5617bd84e6b1868ef93a1817e1c9d1b85d4a39211` (as expected; macOS arm64 and the CI runner) |
+| `okkama-ext-abi-0.1.0.crate` | sha256 `514da5d29c86586aa61706bfe736e4fcc135dc39fb5e3d5f6d82501f8a8e3554` (as expected) |
+| `okkama-ext-macros-0.1.0.crate` | sha256 `50951a7998385bfa24c90fdb6b473339191c8af81a6381095d5aa902a7404699` (as expected) |
+| LICENSE | in each of the three unpacked crates of the directory source the consumer builds from, byte-identical to Okkama's LICENSE, listed in each `.cargo-checksum.json` |
+| Host | Okkama/Blade 0.7.3: `okkama-0.7.3-linux-x86_64.tar.gz` sha256 `e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612` (CI, pinned); `okkama-0.7.3-macos-aarch64.tar.gz` sha256 `4a59e1f363728b38f4a67c8eec4f9d969309bd57c4129be559959a07e5649891` (local) |
+| Rust | 1.97.1 (8bab26f4f 2026-07-14) |
+| Services | the package's tonic 0.14.9 test server (`testserver/`, `tests/proto/echo.proto`); grpcbin `moul/grpcbin@sha256:bd8f2ffdd02d0849fad2d1c754eff4402c867e7a3e0552b8992f4590f5687d20` (grpc-go; native on the runner, amd64 under emulation on the Mac) |
+| CI | [run 47501472822](https://github.com/Okkama-lang/okkama-grpc/actions/runs/47501472822), commit 3d8be57, GitHub `ubuntu-24.04`, native x86_64: all four jobs green |
+
+| Check | macOS arm64 | Linux x86_64 (CI) |
+|---|---|---|
+| `.crate` sha256 equal to the expected values | yes | yes |
+| `env -i`, empty `HOME` and `CARGO_HOME`: `blade new`, `sync`, `check`, `build --locked`, `run` of both README examples, output compared, `--no-native` refused; nothing downloaded | pass | pass |
+| `okkama ext declare` of the library Blade built | matches `src/native.ok` | matches; ELF x86-64 (same BuildID as on 9b0bcf240: the SDK code did not change) |
+| `tests/live.ok`, plain and `OKKAMA_EXT_CHECK=1` | 14/14, 14/14 | pass, pass |
+| `tests/interop.ok`, plain and `OKKAMA_EXT_CHECK=1` | 5/5, 5/5 | pass, pass |
+| `tests/cancel-race.ok`, plain and `OKKAMA_EXT_CHECK=1` | pass, pass | pass, pass |
+| clippy of `native/` against the SDK, lock unchanged; core fmt, clippy, unit, live, interop; Okkama modules | | pass |
+
 ## SDK 0.7.4 candidate, host Okkama 0.7.3 (2026-12-05)
 
 ABI validation #2 (Okkama-lang/okkama#1283): the package on the Rust SDK of the 0.7.4 candidate,
