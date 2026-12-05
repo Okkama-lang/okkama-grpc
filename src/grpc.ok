@@ -32,7 +32,8 @@ module grpc;
 // - A stream holds at most GrpcOptions.stream_buffer received messages. A
 //   reader that falls behind stops the transfer (HTTP/2 flow control) instead
 //   of growing memory. A next() that is cancelled loses nothing: the message
-//   it may have taken comes with the following next().
+//   it may have taken comes with the following next(). Under Within, keep
+//   the next() future and await it after TimedOut (README).
 // - Cancelling a stream, or letting it go out of scope, cancels the call on
 //   the server; a channel can be used again at once.
 
@@ -786,7 +787,9 @@ object GrpcStream {
     // ended with OK, GrpcError.status when it ended with another status.
     // Bound it with Within or cancel the task: the wait ends at once, the
     // stream stays usable, and the message it may have taken comes with the
-    // next call.
+    // next call. Under Within or Before, keep the future and await it after
+    // TimedOut: a next() that had already finished gives its message there
+    // (Okkama-lang/okkama#1335); one that was stopped throws Cancelled.
     async next() is Maybe<@byte> {
         loop {
             let polled = try {

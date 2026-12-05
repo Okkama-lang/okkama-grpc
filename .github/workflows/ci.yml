@@ -229,11 +229,13 @@ jobs:
           library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
           okkama run -t --ext "$library" tests/live.ok
           okkama run -t --ext "$library" tests/interop.ok
+          okkama run -t --ext "$library" tests/cancel-race.ok
       - name: The same with the host's ABI checks (OKKAMA_EXT_CHECK=1)
         run: |
           library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
           OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/live.ok
           OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/interop.ok
+          OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/cancel-race.ok
       - name: Server logs on failure
         if: failure()
         run: |
