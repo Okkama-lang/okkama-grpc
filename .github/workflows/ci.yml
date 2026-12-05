@@ -39,9 +39,9 @@ env:
   # replacement; the packed crates must have these sha256 (what check.py
   # prints for the commit). Empty commit: the job uses crates.io if the SDK is
   # published there and fails with BLOCKED otherwise.
-  OKKAMA_SDK_COMMIT: "9b0bcf240c627178a4bf8d73dddc51ddbcb3778c"
+  OKKAMA_SDK_COMMIT: "183536218c4974dbe638a881cd6d367ef29e029f"
   OKKAMA_SDK_SHA256: >-
-    okkama-ext-0.1.0.crate=9e49cb9811a5aaa7b0c90f9327e1a89a329f5f5eee8a140f9456833c62abdd5e,okkama-ext-abi-0.1.0.crate=a5fb8bc8f2e295e4bb9d3f6795da7155efbf4d2ed528c8ee33ecd0e2b0fd3695,okkama-ext-macros-0.1.0.crate=e65445c9c1783f88dd60447ab2a0a6ded6cd943ba7e922a129d6b41ec8262970
+    okkama-ext-0.1.0.crate=be7ae499fa33d0f86a050ad5617bd84e6b1868ef93a1817e1c9d1b85d4a39211,okkama-ext-abi-0.1.0.crate=514da5d29c86586aa61706bfe736e4fcc135dc39fb5e3d5f6d82501f8a8e3554,okkama-ext-macros-0.1.0.crate=50951a7998385bfa24c90fdb6b473339191c8af81a6381095d5aa902a7404699
   CARGO_TERM_COLOR: never
   OKKAMA_FILES: src/grpc.ok src/proto.ok src/native.ok tests/live.ok tests/interop.ok tests/cancel-race.ok
 

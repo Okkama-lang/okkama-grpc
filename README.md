@@ -21,7 +21,7 @@ way a release would and builds against it (see [CI](#ci)).
 |---|---|---|
 | Okkama / Blade | 0.7.3 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on Linux x86_64 (CI) and macOS arm64; see [docs/verification.md](docs/verification.md). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 of the 0.7.4 candidate, Okkama `release/074` at 9b0bcf240 or later (Okkama-lang/okkama#1238) | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 of the 0.7.4 candidate, Okkama `release/074` at 183536218 (the crates carry the project LICENSE) (Okkama-lang/okkama#1238) | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. No C toolchain beyond the system linker. |
 | Client | tonic 0.14.9 (hyper 1, h2), rustls with ring | TLS roots: a PEM file, or the system's (rustls-native-certs). |
 | Servers tested | the package's own tonic test server (`testserver/`); grpc-go via [grpcbin](https://github.com/moul/grpcbin) | Any gRPC-over-HTTP/2 server should work. |
