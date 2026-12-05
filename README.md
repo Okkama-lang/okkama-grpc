@@ -310,7 +310,7 @@ independent test server generated from `tests/proto/echo.proto` (with protox, no
 |---|---|
 | Okkama modules | released Okkama 0.7.3 (sha256 pinned): `okkama fmt --check`, `lint`, `check`, module tests, README examples compiled in an independent Blade project |
 | Rust core | rustfmt, clippy, unit tests, live tests against the test server, interop tests against grpcbin (grpc-go) |
-| Where the Rust SDK comes from | picks the SDK: the pinned candidate `OKKAMA_SDK_COMMIT` (or the `sdk_candidate` input of a manual run), else crates.io |
+| Where the Rust SDK comes from | picks the SDK: the pinned candidate `OKKAMA_SDK_COMMIT` with the sha256 of its three `.crate` files `OKKAMA_SDK_SHA256` (or both inputs `sdk_candidate` and `sdk_crate_sha256` of a manual run), else crates.io; a commit without the sha256 of all three crates, or sha256 without a commit, fails |
 | Native library, Okkama end to end, Blade smoke (Linux x86_64) | packs the SDK candidate with Okkama's `tools/sdk/check.py` packaging and checks the `.crate` sha256; clippy of `native/`; both README examples through `blade sync`/`build`/`run` in an independent project with empty `HOME` and `CARGO_HOME`, output compared, `--no-native` refused; the library's exports against `src/native.ok`; `tests/live.ok`, `tests/interop.ok` and `tests/cancel-race.ok` through the library Blade built, plain and with `OKKAMA_EXT_CHECK=1` |
 
 With no candidate and no SDK on crates.io the native job fails with `BLOCKED` instead of

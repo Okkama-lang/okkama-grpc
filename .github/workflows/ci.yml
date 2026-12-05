@@ -9,14 +9,15 @@ on:
       sdk_candidate:
         description: >-
           Okkama-lang/okkama commit (full SHA) whose SDK crates are packed on the runner
-          into a local Cargo source; empty = OKKAMA_SDK_COMMIT below
+          into a local Cargo source; give it together with sdk_crate_sha256, or leave both
+          empty for the pin OKKAMA_SDK_COMMIT/OKKAMA_SDK_SHA256 below
         required: false
         default: ""
       sdk_crate_sha256:
         description: >-
-          Expected sha256 of the packed crates, e.g. the ones tools/sdk/check.py printed for
-          the same commit: NAME-VERSION.crate=SHA256, comma separated; empty =
-          OKKAMA_SDK_SHA256 below when the candidate is OKKAMA_SDK_COMMIT, else unchecked
+          The sha256 of all three packed crates of that commit (what tools/sdk/check.py
+          printed for it): okkama-ext-abi, okkama-ext-macros and okkama-ext, each once, as
+          NAME-VERSION.crate=SHA256, comma separated; required with sdk_candidate
         required: false
         default: ""
 
@@ -37,8 +38,11 @@ env:
   # commit (release/074, the 0.7.4 candidate) with Okkama's own
   # tools/sdk/check.py packaging and builds against them through Cargo source
   # replacement; the packed crates must have these sha256 (what check.py
-  # prints for the commit). Empty commit: the job uses crates.io if the SDK is
-  # published there and fails with BLOCKED otherwise.
+  # prints for the commit). The commit and the three sha256 are one pin: they
+  # change together, and a commit without all three (or sha256 without a
+  # commit) fails the "Where the Rust SDK comes from" job. Both empty: the job
+  # uses crates.io if the SDK is published there and fails with BLOCKED
+  # otherwise.
   OKKAMA_SDK_COMMIT: "183536218c4974dbe638a881cd6d367ef29e029f"
   OKKAMA_SDK_SHA256: >-
     okkama-ext-0.1.0.crate=be7ae499fa33d0f86a050ad5617bd84e6b1868ef93a1817e1c9d1b85d4a39211,okkama-ext-abi-0.1.0.crate=514da5d29c86586aa61706bfe736e4fcc135dc39fb5e3d5f6d82501f8a8e3554,okkama-ext-macros-0.1.0.crate=50951a7998385bfa24c90fdb6b473339191c8af81a6381095d5aa902a7404699
@@ -119,13 +123,39 @@ jobs:
           INPUT: ${{ inputs.sdk_candidate }}
           INPUT_SHA256: ${{ inputs.sdk_crate_sha256 }}
         run: |
-          candidate="${INPUT:-$OKKAMA_SDK_COMMIT}"
-          sha256="$INPUT_SHA256"
-          if [ -z "$sha256" ] && [ "$candidate" = "$OKKAMA_SDK_COMMIT" ]; then sha256="$OKKAMA_SDK_SHA256"; fi
+          # The commit and the sha256 of its three crates travel together: from
+          # the inputs (both given) or from the pin (both set). Anything else
+          # would pack a commit with fewer than three crates checked.
+          if [ -n "$INPUT" ] || [ -n "$INPUT_SHA256" ]; then
+            if [ -z "$INPUT" ] || [ -z "$INPUT_SHA256" ]; then
+              echo "::error::sdk_candidate and sdk_crate_sha256 go together: give the commit and the sha256 of its three crates, or neither"
+              exit 1
+            fi
+            candidate="$INPUT"; sha256="$INPUT_SHA256"; origin="inputs sdk_candidate/sdk_crate_sha256"
+          else
+            candidate="$OKKAMA_SDK_COMMIT"; sha256="$OKKAMA_SDK_SHA256"; origin="OKKAMA_SDK_COMMIT/OKKAMA_SDK_SHA256"
+            if [ -z "$candidate" ] && [ -n "$sha256" ]; then
+              echo "::error::OKKAMA_SDK_SHA256 is set without OKKAMA_SDK_COMMIT: the pin is the commit and its sha256 together"
+              exit 1
+            fi
+          fi
           published=0
           if [ -n "$candidate" ]; then
             if ! printf '%s' "$candidate" | grep -Eq '^[0-9a-f]{40}$'; then
               echo "::error::the SDK candidate must be a full 40-character commit SHA, got '$candidate'"
+              exit 1
+            fi
+            # Exactly the three SDK crates, each once, each with a 64-hex sha256.
+            names=""
+            for word in $(printf '%s' "$sha256" | tr ',' ' '); do
+              if ! printf '%s' "$word" | grep -Eq '^okkama-ext(-abi|-macros)?-[0-9]+[.][0-9]+[.][0-9]+[.]crate=[0-9a-f]{64}$'; then
+                echo "::error::$origin: '$word' is not okkama-ext[-abi|-macros]-VERSION.crate=SHA256"
+                exit 1
+              fi
+              names="$names $(printf '%s' "${word%%=*}" | sed -E 's/-[0-9]+[.][0-9]+[.][0-9]+[.]crate$//')"
+            done
+            if [ "$(printf '%s\n' $names | LC_ALL=C sort | tr '\n' ' ')" != "okkama-ext okkama-ext-abi okkama-ext-macros " ]; then
+              echo "::error::$origin: the sha256 must name okkama-ext-abi, okkama-ext-macros and okkama-ext once each, got:$names"
               exit 1
             fi
             label="SDK candidate ${candidate:0:12}, packed locally"
