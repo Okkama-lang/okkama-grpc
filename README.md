@@ -12,8 +12,10 @@ bidirectional streaming, compression and a server are not part of 0.1.0.
 
 Status: 0.1.0, work in progress (branches `work/grpc-package`, `work/grpc-074`). CI:
 [Actions](https://github.com/Okkama-lang/okkama-grpc/actions/workflows/ci.yml). The Okkama Rust
-SDK is not published yet; CI packs the 0.7.4 SDK candidate from the public Okkama repository the
-way a release would and builds against it (see [CI](#ci)).
+SDK is not published yet; CI packs the pinned SDK candidate from the Okkama repository the way a
+release would and builds against it (see [CI](#ci)). The pinned candidate, Okkama `31325422a`
+(the SDK under MIT OR Apache-2.0, [Okkama-lang/okkama#1342](https://github.com/Okkama-lang/okkama/pull/1342)),
+is public; the SDK is not merged or published yet.
 
 ## Requirements and compatibility
 
@@ -21,7 +23,7 @@ way a release would and builds against it (see [CI](#ci)).
 |---|---|---|
 | Okkama / Blade | 0.7.3 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on Linux x86_64 (CI) and macOS arm64; see [docs/verification.md](docs/verification.md). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 of the 0.7.4 candidate, Okkama `release/074` at 183536218 (the crates carry the project LICENSE) (Okkama-lang/okkama#1238) | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, MIT OR Apache-2.0 (each crate carries LICENSE-MIT and LICENSE-APACHE), Okkama `31325422a` (branch `license/sdk-mit-apache-074` on `release/074`, PR #1342; Okkama-lang/okkama#1238); built and tested before on `release/074` at 183536218 | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. No C toolchain beyond the system linker. |
 | Client | tonic 0.14.9 (hyper 1, h2), rustls with ring | TLS roots: a PEM file, or the system's (rustls-native-certs). |
 | Servers tested | the package's own tonic test server (`testserver/`); grpc-go via [grpcbin](https://github.com/moul/grpcbin) | Any gRPC-over-HTTP/2 server should work. |
@@ -308,9 +310,10 @@ independent test server generated from `tests/proto/echo.proto` (with protox, no
 
 | Job | Runs |
 |---|---|
-| Okkama modules | released Okkama 0.7.3 (sha256 pinned): `okkama fmt --check`, `lint`, `check`, module tests, README examples compiled in an independent Blade project |
+| Which Okkama host | released Okkama 0.7.3 (`OKKAMA_VERSION`, sha256 pinned) while 0.7.4 is not published (today: only the candidate `release/074` 54f9821b4); once `v0.7.4` is published it fails until `OKKAMA_NEXT_SHA256` pins that release's `linux-x86_64` sha256, then every job uses 0.7.4 and the native job also runs `tests/cancel-race-plain.ok` |
+| Okkama modules | the host above (sha256 pinned): `okkama fmt --check`, `lint`, `check`, module tests, README examples compiled in an independent Blade project |
 | Rust core | rustfmt, clippy, unit tests, live tests against the test server, interop tests against grpcbin (grpc-go) |
-| Where the Rust SDK comes from | picks the SDK: the pinned candidate `OKKAMA_SDK_COMMIT` (or the `sdk_candidate` input of a manual run), else crates.io |
+| Where the Rust SDK comes from | picks the SDK: the pinned candidate `OKKAMA_SDK_COMMIT` with the sha256 of its three `.crate` files `OKKAMA_SDK_SHA256` (or both inputs `sdk_candidate` and `sdk_crate_sha256` of a manual run), else crates.io; a commit without the sha256 of all three crates, or sha256 without a commit, fails |
 | Native library, Okkama end to end, Blade smoke (Linux x86_64) | packs the SDK candidate with Okkama's `tools/sdk/check.py` packaging and checks the `.crate` sha256; clippy of `native/`; both README examples through `blade sync`/`build`/`run` in an independent project with empty `HOME` and `CARGO_HOME`, output compared, `--no-native` refused; the library's exports against `src/native.ok`; `tests/live.ok`, `tests/interop.ok` and `tests/cancel-race.ok` through the library Blade built, plain and with `OKKAMA_EXT_CHECK=1` |
 
 With no candidate and no SDK on crates.io the native job fails with `BLOCKED` instead of
@@ -318,4 +321,21 @@ skipping.
 
 ## License
 
-No license has been chosen for this repository yet.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision this package
+pins (Okkama `31325422a`, #1238) on; SDK revisions before it, such as 183536218, were
+GPL-3.0-only.
