@@ -231,12 +231,15 @@ let call = GrpcCall(method, message).concealed("authorization", SecretBytes("Bea
   it back: when the host discards the result, the SDK's `Taken` puts the message back at the
   front of the stream, and when the result reached `GrpcStream` but not its caller, the stream's
   `seen` confirmation hands it out again. `GrpcStream.retaken()` counts both.
-- **Bounding one `next()` with `Within` or `Before`: keep the origin.** A limit can pass just
-  after `next()`'s last `await` finished. `next()` then still produces its message, and `Within`
-  throws `TimedOut` while the message sits in the origin future (Okkama's current contract,
-  Okkama-lang/okkama#1335). Keep the future and await it after `TimedOut`: it gives the message,
-  or throws `Cancelled` when `next()` was really stopped, and then the message comes with the
-  following `next()`. This is right whichever way #1335 is decided.
+- **Bounding one `next()` with `Within` or `Before`.** A limit can pass just after `next()`'s
+  last `await` finished; `next()` then still produces its message (Okkama-lang/okkama#1335).
+  From Okkama 0.7.4 on, `Within` and `Before` return that message and throw `TimedOut` only
+  when the cancellation really stopped `next()`; a plain `catch failure is TimedOut` loses
+  nothing, and the message a stopped `next()` had taken comes with the following `next()`.
+  On Okkama 0.7.3, `Within` throws `TimedOut` and the message stays in the origin future, so
+  keep the future and await it after `TimedOut`: it gives the message, or throws `Cancelled`.
+  That pattern stays correct on 0.7.4 (the `catch` is then reached only when `next()` was
+  stopped), so code that must run on both hosts can keep it.
 
   ```okkama,ignore
   let origin = stream.next();
@@ -251,9 +254,11 @@ let call = GrpcCall(method, message).concealed("authorization", SecretBytes("Bea
   ```
 
   `tests/cancel-race.ok` reads streams this way with limits of 1 to 3 ms against a tick every
-  millisecond and checks every tick arrives once, in order (in CI). Measured: 0 of 12 000 ticks
-  lost, 2 099 limits passed, 13 of them after `next()` had finished. Without keeping the origin,
-  6 of 12 000 were lost. Deadlines (`GrpcCall.limited`), task cancellation of a waiting
+  millisecond and checks every tick arrives once, in order (in CI, host 0.7.3);
+  `tests/cancel-race-plain.ok` does the same with a plain `catch` and needs 0.7.4. Measured,
+  12 000 ticks each: on 0.7.3 keeping the origin lost 0 (13 messages came from the origin
+  future), a plain `catch` lost 6 and 10 in two runs; on 0.7.4 both lost 0, and no message had
+  to come from the origin future. Deadlines (`GrpcCall.limited`), task cancellation of a waiting
   `next()` and `GrpcStream.cancel()` need nothing extra.
 - **Streams and memory.** A stream holds at most `GrpcOptions.stream_buffer` received messages
   (16 by default), plus the one handed out last until the following `next()` confirms it, each
@@ -290,6 +295,7 @@ okkama run -t src/proto.ok && okkama run -t src/grpc.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/live.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/interop.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/cancel-race.ok
+okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/cancel-race-plain.ok  # Okkama 0.7.4+
 ```
 
 Building `native/` needs the packed SDK: copy `/PATH/TO/sdk/config.toml` from

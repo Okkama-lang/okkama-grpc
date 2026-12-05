@@ -1,5 +1,42 @@
 # Verification record
 
+## Host 0.7.4 candidate 54f9821b4, Packages 47511766886, macOS arm64 (2026-12-05)
+
+The host-dependent checks again, on the Okkama 0.7.4 candidate host: `release/074` at
+54f9821b4fe67c15a02775acc302229247e8301a, archive `okkama-0.7.4-nightly.20261205.54f9821-macos-aarch64.tar.gz`
+from [Packages run 47511766886](https://github.com/Okkama-lang/okkama/actions/runs/47511766886),
+sha256 `c6bab5edc851b2859235b7d002e90646a72e4ada61544f7b63e15cc06ea0621e` (checked against its
+`.sha256`), installed into a private prefix; `okkama --version` and `blade --version` print 0.7.4.
+The SDK is unchanged: the directory source of the candidate run below (`.crate` sha256
+`be7ae499…`, `514da5d2…`, `50951a79…`), not repacked. Rust 1.97.1. Servers on their own ports:
+the test server on 50161–50163, grpcbin (same digest) on 59100–59101. Local only: Linux x86_64 on
+this host follows once the tagged Packages build is published (package CI cannot fetch another
+repository's artifacts without a token). Rust core, `.crate` hashes and LICENSE were not
+repeated (host-independent, confirmed below).
+
+| Check | Result |
+|---|---|
+| `env -i`, empty `HOME` and `CARGO_HOME`: `blade new`, `sync`, `check`, `build --locked`, `run` of both README examples with Blade 0.7.4 | output equal to `tests/readme/*.out`; nothing downloaded |
+| `blade run --no-native` | refused, exit 1 ("Native symbol grpc/native@0::channel/1 is not registered") |
+| `okkama ext declare` of the library Blade built | matches `src/native.ok` |
+| `okkama fmt --check`, `lint` (no errors or warnings; 11 style notes), `check` of all modules and tests | pass |
+| `src/grpc.ok`, `src/proto.ok` module tests and doc examples | pass |
+| `tests/live.ok`, plain and `OKKAMA_EXT_CHECK=1` (Within around unary and next, deadlines on unary and stream, cancellation and cleanup, slow reader, Taken around the native next) | 14/14, 14/14 |
+| `tests/interop.ok`, plain and `OKKAMA_EXT_CHECK=1` | 5/5, 5/5 |
+| `tests/cancel-race.ok` (keeping the origin), plain and `OKKAMA_EXT_CHECK=1` | pass, pass |
+| `tests/cancel-race-plain.ok` (a plain `catch`, no origin kept), plain and `OKKAMA_EXT_CHECK=1` | pass, pass |
+
+#1335 on this host, 40 streams of 300 ticks, `Within` 1–3 ms around each `next()`:
+
+| Reader | Host 0.7.4 | Host 0.7.3 (same library) |
+|---|---|---|
+| plain `catch` | 0 lost of 12 000 (1 804 limits passed) | 10 lost of 12 000 (2 123 limits passed) |
+| keep the origin | 0 lost (2 276 limits passed; 0 messages had to come from the origin future) | 0 lost (13 came from the origin future) |
+
+The extension-free program of the first finding (an origin waiting 2 ms under a 1 ms limit):
+on 0.7.4 2 994 produced, 2 994 received, 6 timeouts; on 0.7.3 987 of 1 000 timed-out values
+lost. No host or SDK defect found.
+
 ## CANDIDATE run: SDK release/074 at 183536218, crates with LICENSE (2026-12-05)
 
 A candidate run, not the release: the SDK of Okkama `release/074` at

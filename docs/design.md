@@ -130,7 +130,10 @@ patterns are right whatever that decision is:
    following `next()`.
 
 The package takes 2: it works with `GrpcStream.next()` as it is, needs no second API, and stays
-correct if #1335 makes the value win (then the `catch` is never reached). README shows it and
+correct if #1335 makes the value win (then the `catch` is never reached). Okkama 0.7.4 did make
+the value win: there a plain `catch` around `Within` loses nothing for this one-frame wrapper
+(`tests/cancel-race-plain.ok`: 0 of 12 000), and the pattern matters only for code that must
+also run on 0.7.3. README shows it and
 `tests/cancel-race.ok` checks it in CI: 0 of 12 000 ticks lost with `Within` limits of 1 to
 3 ms around each `next()`, where 13 limits passed after `next()` had finished; without keeping
 the origin, 6 of 12 000 were lost. With `Within` directly around the native `next` (pattern 1),
