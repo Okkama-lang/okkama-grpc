@@ -38,17 +38,20 @@ Found (reported to Okkama for milestone #36, not fixed here):
   origin that waits 2 ms under a 1 ms limit finished its work in about 990 of 1 000 timeouts,
   and each value was discarded. `tests/cancel-race.ok` reproduces the loss; it is not in CI.
 
+Linux x86_64: CI [run 47497967388](https://github.com/Okkama-lang/okkama-grpc/actions/runs/47497967388) on commit 4f85209, GitHub `ubuntu-24.04` runner (native x86_64, no
+emulation), Rust 1.97.1.
+
 | Check | macOS arm64 | Linux x86_64 (CI) |
 |---|---|---|
-| `.crate` sha256 equal to check.py's for 9b0bcf240 | yes | see below |
-| Directory source: 89 crates.io packages checked against `native/Cargo.lock`, 3 packed | pass | |
-| `cargo build --release --locked --offline` of `native/` with an empty `CARGO_HOME`, lock unchanged | pass | |
-| `env -i`, empty `HOME` and `CARGO_HOME`: `blade new`, `blade sync`, `okkama check`, `blade build` (`--locked`), `blade run` of both README examples, output equal to `tests/readme/*.out`, `blade run --no-native` refused (exit 1, native symbol not registered); nothing downloaded into `CARGO_HOME` | pass | |
-| `okkama ext declare` of the library Blade built | matches `src/native.ok` (22 functions, 3 native objects) | |
-| `tests/live.ok` through that library, plain and `OKKAMA_EXT_CHECK=1` | 14/14, 14/14 | |
-| `tests/interop.ok` (grpcbin, amd64 under emulation), plain and `OKKAMA_EXT_CHECK=1` | 5/5, 5/5 | |
-| `okkama fmt --check`, `lint` (no errors or warnings), `check`; `src/grpc.ok` and `src/proto.ok` module tests | pass | |
-| core: unit tests (stream, channel), `--test live` 14/14, `--test interop` 2/2 | pass | |
+| `.crate` sha256 equal to check.py's for 9b0bcf240 | yes | yes |
+| Directory source: 89 crates.io packages checked against `native/Cargo.lock`, 3 packed | pass | pass |
+| `cargo build --release --locked --offline` of `native/` with an empty `CARGO_HOME`, lock unchanged | pass | clippy `-D warnings`, lock unchanged |
+| `env -i`, empty `HOME` and `CARGO_HOME`: `blade new`, `blade sync`, `okkama check`, `blade build` (`--locked`), `blade run` of both README examples, output equal to `tests/readme/*.out`, `blade run --no-native` refused (exit 1, native symbol not registered); nothing downloaded into `CARGO_HOME` | pass | pass (`env -i`) |
+| `okkama ext declare` of the library Blade built | matches `src/native.ok` (22 functions, 3 native objects) | matches; ELF 64-bit x86-64 |
+| `tests/live.ok` through that library, plain and `OKKAMA_EXT_CHECK=1` | 14/14, 14/14 | pass, pass |
+| `tests/interop.ok` (grpcbin), plain and `OKKAMA_EXT_CHECK=1` | 5/5, 5/5 (amd64 under emulation) | pass, pass (native) |
+| `okkama fmt --check`, `lint` (no errors or warnings), `check`; `src/grpc.ok` and `src/proto.ok` module tests | pass | pass |
+| core: rustfmt, clippy, unit tests, `--test live` 14/14, `--test interop` 2/2 | unit tests of stream and channel, live, interop | all |
 
 ## 0.1.0 on SDK d79ec7cc4 and Okkama 0.7.2 (2026-12-04)
 
