@@ -34,18 +34,23 @@ env:
   OKKAMA_SHA256: "e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612"
   RUST_VERSION: "1.97"
   # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
-  # crates.io. The native job packs the SDK crates of this public Okkama
-  # commit (release/074, the 0.7.4 candidate) with Okkama's own
-  # tools/sdk/check.py packaging and builds against them through Cargo source
-  # replacement; the packed crates must have these sha256 (what check.py
-  # prints for the commit). The commit and the three sha256 are one pin: they
-  # change together, and a commit without all three (or sha256 without a
-  # commit) fails the "Where the Rust SDK comes from" job. Both empty: the job
-  # uses crates.io if the SDK is published there and fails with BLOCKED
-  # otherwise.
-  OKKAMA_SDK_COMMIT: "183536218c4974dbe638a881cd6d367ef29e029f"
+  # crates.io. The native job packs the SDK crates of this Okkama commit with
+  # Okkama's own tools/sdk/check.py packaging and builds against them through
+  # Cargo source replacement; the packed crates must have these sha256 (what
+  # check.py prints for the commit). The commit and the three sha256 are one
+  # pin: they change together, and a commit without all three (or sha256
+  # without a commit) fails the "Where the Rust SDK comes from" job. Both
+  # empty: the job uses crates.io if the SDK is published there and fails with
+  # BLOCKED otherwise.
+  # The pin is cef6eed4c (branch license/sdk-mit-apache on release/074
+  # 54f9821b4): the SDK under MIT OR Apache-2.0, each crate with LICENSE-MIT
+  # and LICENSE-APACHE. It is NOT public yet: until Okkama-lang/okkama has the
+  # commit, the checkout of the SDK sources below fails. If it lands under
+  # another SHA, the commit and the three sha256 are re-pinned in one change
+  # (the sha256 do not depend on the SHA: the crates hold no VCS info).
+  OKKAMA_SDK_COMMIT: "cef6eed4cbcfdc4f9cd19798479297be3a987763"
   OKKAMA_SDK_SHA256: >-
-    okkama-ext-0.1.0.crate=be7ae499fa33d0f86a050ad5617bd84e6b1868ef93a1817e1c9d1b85d4a39211,okkama-ext-abi-0.1.0.crate=514da5d29c86586aa61706bfe736e4fcc135dc39fb5e3d5f6d82501f8a8e3554,okkama-ext-macros-0.1.0.crate=50951a7998385bfa24c90fdb6b473339191c8af81a6381095d5aa902a7404699
+    okkama-ext-0.1.0.crate=63dd4e2d03965e546f530e7c33e19f462e76bd953a8189cbf31f76bedc1a62b3,okkama-ext-abi-0.1.0.crate=4a66988b8a9700a1365d36cac1bf7b53bcc008388565a3daecae5e607d5bdf31,okkama-ext-macros-0.1.0.crate=b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b
   CARGO_TERM_COLOR: never
   OKKAMA_FILES: src/grpc.ok src/proto.ok src/native.ok tests/live.ok tests/interop.ok tests/cancel-race.ok
 
@@ -204,7 +209,7 @@ jobs:
           rustup default "$RUST_VERSION"
           rustc --version --verbose
           cargo --version
-      - name: SDK candidate sources (public Okkama, sparse checkout at the pinned commit)
+      - name: SDK candidate sources (Okkama-lang/okkama, sparse checkout at the pinned commit)
         if: env.SDK_CANDIDATE != ''
         uses: actions/checkout@v4
         with:

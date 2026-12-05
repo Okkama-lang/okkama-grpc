@@ -12,8 +12,10 @@ bidirectional streaming, compression and a server are not part of 0.1.0.
 
 Status: 0.1.0, work in progress (branches `work/grpc-package`, `work/grpc-074`). CI:
 [Actions](https://github.com/Okkama-lang/okkama-grpc/actions/workflows/ci.yml). The Okkama Rust
-SDK is not published yet; CI packs the 0.7.4 SDK candidate from the public Okkama repository the
-way a release would and builds against it (see [CI](#ci)).
+SDK is not published yet; CI packs the pinned SDK candidate from the Okkama repository the way a
+release would and builds against it (see [CI](#ci)). The pinned candidate, Okkama `cef6eed4c`
+(the SDK under MIT OR Apache-2.0), is not public yet, so the native job cannot fetch it until it
+is.
 
 ## Requirements and compatibility
 
@@ -21,7 +23,7 @@ way a release would and builds against it (see [CI](#ci)).
 |---|---|---|
 | Okkama / Blade | 0.7.3 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on Linux x86_64 (CI) and macOS arm64; see [docs/verification.md](docs/verification.md). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 of the 0.7.4 candidate, Okkama `release/074` at 183536218 (the crates carry the project LICENSE) (Okkama-lang/okkama#1238) | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, MIT OR Apache-2.0 (each crate carries LICENSE-MIT and LICENSE-APACHE), Okkama `cef6eed4c` on `release/074` 54f9821b4, not public yet (Okkama-lang/okkama#1238); built and tested before on `release/074` at 183536218 | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. No C toolchain beyond the system linker. |
 | Client | tonic 0.14.9 (hyper 1, h2), rustls with ring | TLS roots: a PEM file, or the system's (rustls-native-certs). |
 | Servers tested | the package's own tonic test server (`testserver/`); grpc-go via [grpcbin](https://github.com/moul/grpcbin) | Any gRPC-over-HTTP/2 server should work. |
@@ -332,7 +334,7 @@ any additional terms or conditions.
 
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
-distributes a built library has to follow them too. At the SDK revision this package currently
-builds against, the SDK crates (`okkama-ext`, `okkama-ext-abi`, `okkama-ext-macros`) are
-GPL-3.0-only; a distributed library that links them may have to meet GPL-3.0 terms until it is
-built against an SDK under MIT OR Apache-2.0.
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision this package
+pins (Okkama `cef6eed4c`, #1238) on; SDK revisions before it, such as 183536218, were
+GPL-3.0-only.
