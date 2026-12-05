@@ -32,6 +32,17 @@ env:
   OKKAMA_VERSION: "0.7.3"
   # sha256 of okkama-0.7.3-linux-x86_64.tar.gz as published on 2026-12-04
   OKKAMA_SHA256: "e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612"
+  # The next host, Okkama 0.7.4: today only a candidate (release/074 at
+  # 54f9821b4fe67c15a02775acc302229247e8301a, Packages run 47511766886,
+  # artifacts only), not a release, so the jobs run on OKKAMA_VERSION above.
+  # The "Which Okkama host" job switches by itself once v0.7.4 is published on
+  # Okkama-lang/okkama: it then fails until OKKAMA_NEXT_SHA256 holds the
+  # sha256 of the published okkama-0.7.4-linux-x86_64.tar.gz (checked against
+  # the release's .sha256 by scripts/install-okkama.sh), and from then on every
+  # job installs 0.7.4 and the native job also runs tests/cancel-race-plain.ok.
+  # A sha256 set while v0.7.4 is not published fails as well.
+  OKKAMA_NEXT_VERSION: "0.7.4"
+  OKKAMA_NEXT_SHA256: ""
   RUST_VERSION: "1.97"
   # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
   # crates.io. The native job packs the SDK crates of this Okkama commit with
@@ -55,15 +66,69 @@ env:
   OKKAMA_FILES: src/grpc.ok src/proto.ok src/native.ok tests/live.ok tests/interop.ok tests/cancel-race.ok
 
 jobs:
+  host:
+    name: Which Okkama host (the released one, or the next once published)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      sha256: ${{ steps.pick.outputs.sha256 }}
+      next: ${{ steps.pick.outputs.next }}
+    steps:
+      - id: pick
+        run: |
+          for value in "$OKKAMA_SHA256" "$OKKAMA_NEXT_SHA256"; do
+            if [ -n "$value" ] && ! printf '%s' "$value" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::a host sha256 must be 64 hex digits, got '$value'"
+              exit 1
+            fi
+          done
+          if [ -z "$OKKAMA_SHA256" ]; then
+            echo "::error::OKKAMA_SHA256 (the sha256 of okkama-$OKKAMA_VERSION-linux-x86_64.tar.gz) is not set"
+            exit 1
+          fi
+          # Published = the release's .sha256 asset is there (HTTP 200); 404 = not
+          # published; anything else (network, rate limit) fails rather than guess.
+          asset="https://github.com/Okkama-lang/okkama/releases/download/v$OKKAMA_NEXT_VERSION/okkama-$OKKAMA_NEXT_VERSION-linux-x86_64.tar.gz.sha256"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -L "$asset" || true)"
+          case "$code" in
+            200)
+              if [ -z "$OKKAMA_NEXT_SHA256" ]; then
+                echo "::error title=Okkama $OKKAMA_NEXT_VERSION is published::pin its okkama-$OKKAMA_NEXT_VERSION-linux-x86_64.tar.gz sha256 in OKKAMA_NEXT_SHA256 (from the release, checked); until then this CI does not choose a host"
+                exit 1
+              fi
+              version="$OKKAMA_NEXT_VERSION"; sha256="$OKKAMA_NEXT_SHA256"; next=1 ;;
+            404)
+              if [ -n "$OKKAMA_NEXT_SHA256" ]; then
+                echo "::error::OKKAMA_NEXT_SHA256 is set, but Okkama $OKKAMA_NEXT_VERSION is not published"
+                exit 1
+              fi
+              echo "::notice::Okkama $OKKAMA_NEXT_VERSION is not published (only a candidate); host: released $OKKAMA_VERSION"
+              version="$OKKAMA_VERSION"; sha256="$OKKAMA_SHA256"; next=0 ;;
+            *)
+              echo "::error::cannot tell whether Okkama $OKKAMA_NEXT_VERSION is published: HTTP '$code' for $asset"
+              exit 1 ;;
+          esac
+          echo "host: Okkama $version, sha256 $sha256"
+          {
+            echo "version=$version"
+            echo "sha256=$sha256"
+            echo "next=$next"
+          } >> "$GITHUB_OUTPUT"
+
   okkama:
-    name: Okkama modules (released 0.7.3)
+    name: Okkama modules (released ${{ needs.host.outputs.version }})
+    needs: host
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      OKKAMA_HOST_VERSION: ${{ needs.host.outputs.version }}
+      OKKAMA_HOST_SHA256: ${{ needs.host.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - name: Install released Okkama/Blade (sha256 pinned)
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION" "$OKKAMA_SHA256"
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_HOST_VERSION" "$OKKAMA_HOST_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
         run: okkama fmt --check $OKKAMA_FILES
@@ -179,14 +244,17 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   native-and-smoke:
-    name: Native library, Okkama end to end, Blade smoke, linux x86_64 (${{ needs.sdk.outputs.label }})
-    needs: sdk
+    name: Native library, Okkama end to end, Blade smoke, linux x86_64, Okkama ${{ needs.host.outputs.version }} (${{ needs.sdk.outputs.label }})
+    needs: [host, sdk]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       SDK_CANDIDATE: ${{ needs.sdk.outputs.candidate }}
       SDK_CRATE_SHA256: ${{ needs.sdk.outputs.sha256 }}
       OKKAMA_SDK_PUBLISHED: ${{ needs.sdk.outputs.published }}
+      OKKAMA_HOST_VERSION: ${{ needs.host.outputs.version }}
+      OKKAMA_HOST_SHA256: ${{ needs.host.outputs.sha256 }}
+      OKKAMA_HOST_NEXT: ${{ needs.host.outputs.next }}
     steps:
       - uses: actions/checkout@v4
       - name: SDK availability
@@ -201,7 +269,7 @@ jobs:
           test "$(uname -m)" = x86_64
       - name: Install released Okkama/Blade (sha256 pinned)
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION" "$OKKAMA_SHA256"
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_HOST_VERSION" "$OKKAMA_HOST_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Rust toolchain
         run: |
@@ -271,6 +339,12 @@ jobs:
           OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/live.ok
           OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/interop.ok
           OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/cancel-race.ok
+      - name: Plain catch under Within loses no message (tests/cancel-race-plain.ok, Okkama 0.7.4 on)
+        if: env.OKKAMA_HOST_NEXT == '1'
+        run: |
+          library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
+          okkama run -t --ext "$library" tests/cancel-race-plain.ok
+          OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/cancel-race-plain.ok
       - name: Server logs on failure
         if: failure()
         run: |
