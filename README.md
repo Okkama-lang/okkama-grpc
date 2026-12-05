@@ -10,18 +10,18 @@ Messages are bytes. `grpc/proto` writes and reads the Protocol Buffers wire form
 field (`ProtoWriter`, `ProtoMessage`); there is no code generator. Client streaming,
 bidirectional streaming, compression and a server are not part of 0.1.0.
 
-Status: 0.1.0, work in progress on branch `work/grpc-package`. CI:
-[Actions](https://github.com/Okkama-lang/okkama-grpc/actions/workflows/ci.yml). Building the
-native library needs the unpublished Okkama Rust SDK, so CI cannot build or run it yet; see
-[What CI can and cannot check](#what-ci-can-and-cannot-check).
+Status: 0.1.0, work in progress (branches `work/grpc-package`, `work/grpc-074`). CI:
+[Actions](https://github.com/Okkama-lang/okkama-grpc/actions/workflows/ci.yml). The Okkama Rust
+SDK is not published yet; CI packs the 0.7.4 SDK candidate from the public Okkama repository the
+way a release would and builds against it (see [CI](#ci)).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on macOS arm64; see [docs/verification.md](docs/verification.md). |
+| Okkama / Blade | 0.7.3 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on Linux x86_64 (CI) and macOS arm64; see [docs/verification.md](docs/verification.md). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 at revision d79ec7cc4 or later (Okkama-lang/okkama#1238, #1257) | **Not published** (not on crates.io, not in a public repository). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 of the 0.7.4 candidate, Okkama `release/074` at 9b0bcf240 or later (Okkama-lang/okkama#1238) | **Not on crates.io yet.** Uses the cancellation watcher `cancel.wait()` (#1289), `Taken<T>` (#1290) and `#[state(bytes = ...)]` (#1301). |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. No C toolchain beyond the system linker. |
 | Client | tonic 0.14.9 (hyper 1, h2), rustls with ring | TLS roots: a PEM file, or the system's (rustls-native-certs). |
 | Servers tested | the package's own tonic test server (`testserver/`); grpc-go via [grpcbin](https://github.com/moul/grpcbin) | Any gRPC-over-HTTP/2 server should work. |
@@ -29,18 +29,25 @@ native library needs the unpublished Okkama Rust SDK, so CI cannot build or run 
 ## Installation
 
 The SDK is not on crates.io yet. The package's `native/Cargo.toml` asks for it as it will be
-published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published, the
-*application* tells Cargo where an SDK copy is. From a clean checkout:
+published (`okkama-ext = "0.1.0"`), its `native/Cargo.lock` records the SDK crates as crates.io
+packages, and it ships no SDK code. Until the SDK is published, the SDK crates are packed locally
+the way a release packs them, and the *application* replaces crates.io with a local directory
+that holds them (Cargo source replacement; no `[patch]`, `path` or `git` anywhere). From a clean
+checkout:
 
-1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2):
+1. Install Okkama 0.7.3 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.3):
    check the `.sha256`, run `./install.sh --prefix DIR`, put `DIR/bin` on `PATH`
    (`scripts/install-okkama.sh DIR` does all three).
-2. Get an SDK copy: the crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
-   Okkama's `okkama-rs/crates` at a revision that has #1257. In a standalone copy, give each
-   `Cargo.toml` explicit `edition = "2024"`, `rust-version = "1.97"` and
-   `license = "GPL-3.0-only"` instead of the workspace settings.
+2. Pack the SDK: in a git checkout of `Okkama-lang/okkama` with the SDK revision at `HEAD`
+   (shallow and sparse is enough: `okkama-rs/` and `tools/sdk/`), run this package's
+   `scripts/sdk-candidate.sh /PATH/TO/okkama /PATH/TO/sdk`. It packs `okkama-ext-abi`,
+   `okkama-ext-macros` and `okkama-ext` with the packaging stage of Okkama's own
+   `tools/sdk/check.py`, so the `.crate` files are byte for byte the ones a release would
+   publish, and prints their sha256 (extra `NAME-VERSION.crate=SHA256` arguments must match).
+   It writes `/PATH/TO/sdk/crates`, a directory with the packed SDK and every crates.io package
+   of `native/Cargo.lock` (checked against the lock's checksums), and `/PATH/TO/sdk/config.toml`.
 3. In your project, depend on this package with a pinned version, allow its native code and
-   point Cargo at the SDK:
+   point Cargo at the packed SDK:
 
    ```toml
    # blade.toml
@@ -51,10 +58,15 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    allow = ["grpc"]
    ```
 
+   Copy `/PATH/TO/sdk/config.toml` to `.cargo/config.toml` in the project root (keep it out of
+   version control). It reads:
+
    ```toml
-   # .cargo/config.toml in the project root (keep it out of version control)
-   [patch.crates-io]
-   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
+   [source.crates-io]
+   replace-with = "okkama-sdk-candidate"
+
+   [source.okkama-sdk-candidate]
+   directory = "/PATH/TO/sdk/crates"
    ```
 
 4. `blade sync` copies the package into `pkg/grpc` and records it in `blade.lock`; it runs no
@@ -62,7 +74,8 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    `target/native/grpc`, and `blade run` loads it. Import the modules as
    `import "pkg/grpc/src/grpc" take ...;` and `import "pkg/grpc/src/proto" take ...;`.
 
-`scripts/consumer-smoke.sh` does exactly this in a temporary directory from `git archive HEAD`.
+`scripts/consumer-smoke.sh` does exactly this in a temporary directory from `git archive HEAD`
+(with `OKKAMA_SDK_CANDIDATE=/PATH/TO/sdk`); CI runs it with an empty `HOME` and `CARGO_HOME`.
 
 ## Quickstart
 
@@ -211,12 +224,24 @@ let call = GrpcCall(method, message).concealed("authorization", SecretBytes("Bea
 - **Deadlines.** `GrpcCall.limited(d)` sends `grpc-timeout` and ends the call locally when `d`
   passes, with `deadline_exceeded` and outcome `unknown`; the client resets the HTTP/2 stream,
   so the server sees the call cancelled. For a stream the deadline covers the whole stream.
-- **Cancellation.** `Within`, `Before` and task cancellation end a waiting call within about
-  10 ms and reset the HTTP/2 stream (RST_STREAM CANCEL), which the server sees as CANCELLED.
-  The outcome of a cancelled unary call is unknown. A cancelled `next()` loses nothing: a
-  message it may have taken is handed out by the following `next()`.
+- **Cancellation.** `Within`, `Before` and task cancellation end a waiting call within a few
+  milliseconds (the SDK's cancellation watcher; a 100 ms `Within` returns after 102–107 ms)
+  and reset the HTTP/2 stream (RST_STREAM CANCEL), which the server sees as CANCELLED. The
+  outcome of a cancelled unary call is unknown. A cancelled `next()` that took a message gives
+  it back: when the host discards the result, the SDK's `Taken` puts the message back at the
+  front of the stream, and when the result reached `GrpcStream` but not its caller, the stream's
+  `seen` confirmation hands it out again. `GrpcStream.retaken()` counts both.
+- **Known issue (Okkama 0.7.3 host).** A `Within` or `Before` limit that passes in the same
+  millisecond as a message arrives can still lose that message: the cancelled `next()` finishes
+  with the message, and `Within` throws `TimedOut` and discards it. Measured with limits of 1 to
+  3 ms against a tick every millisecond: 6 messages of 12 000, while 2 470 limits passed. Neither the SDK nor this
+  package can see it; it was reported to Okkama from Okkama-lang/okkama#1283, and
+  `tests/cancel-race.ok` reproduces it. Plain cancellation of a waiting `next()` (no message
+  arriving at that moment), deadlines and `GrpcStream.cancel()` are not affected. Where every
+  message matters, bound the whole stream with `GrpcCall.limited` instead of each `next()`.
 - **Streams and memory.** A stream holds at most `GrpcOptions.stream_buffer` received messages
-  (16 by default), each at most `max_message_bytes` (4 MiB). A reader that falls behind stops
+  (16 by default), plus the one handed out last until the following `next()` confirms it, each
+  at most `max_message_bytes` (4 MiB). A reader that falls behind stops
   the transfer: HTTP/2 flow control holds the server back once the stream window
   (`stream_window`, 1 MiB) is full. `GrpcStream.cancel()`, or the stream going out of scope,
   cancels the call and frees its task. Many stalled streams on one channel can fill the
@@ -248,20 +273,26 @@ cargo test --locked --manifest-path core/Cargo.toml --test interop
 okkama run -t src/proto.ok && okkama run -t src/grpc.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/live.ok
 okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/interop.ok
+okkama run -t --ext native/target/release/libokkama_grpc.dylib tests/cancel-race.ok  # known host issue
 ```
+
+Building `native/` needs the packed SDK: copy `/PATH/TO/sdk/config.toml` from
+`scripts/sdk-candidate.sh` to `$CARGO_HOME/config.toml` or to `.cargo/config.toml` here.
 
 `core/` is the tonic adapter without SDK dependency, `native/` the SDK glue, `testserver/` the
 independent test server generated from `tests/proto/echo.proto` (with protox, no `protoc`).
 
-## What CI can and cannot check
+## CI
 
-| Job | Runs | State |
-|---|---|---|
-| Okkama modules | `okkama fmt`, `lint`, `check`, module tests, README examples compiled in an independent Blade project | green |
-| Rust core | rustfmt, clippy, unit tests, live tests against the test server, interop tests against grpcbin (grpc-go) | green |
-| Native library and end to end | building `native/`, `okkama run -t --ext` of `tests/live.ok` and `tests/interop.ok`, the README examples through `blade build`/`blade run` | **BLOCKED**: fails on purpose while the SDK is unpublished (Okkama-lang/okkama#1238) |
+| Job | Runs |
+|---|---|
+| Okkama modules | released Okkama 0.7.3 (sha256 pinned): `okkama fmt --check`, `lint`, `check`, module tests, README examples compiled in an independent Blade project |
+| Rust core | rustfmt, clippy, unit tests, live tests against the test server, interop tests against grpcbin (grpc-go) |
+| Where the Rust SDK comes from | picks the SDK: the pinned candidate `OKKAMA_SDK_COMMIT` (or the `sdk_candidate` input of a manual run), else crates.io |
+| Native library, Okkama end to end, Blade smoke (Linux x86_64) | packs the SDK candidate with Okkama's `tools/sdk/check.py` packaging and checks the `.crate` sha256; clippy of `native/`; both README examples through `blade sync`/`build`/`run` in an independent project with empty `HOME` and `CARGO_HOME`, output compared, `--no-native` refused; the library's exports against `src/native.ok`; `tests/live.ok` and `tests/interop.ok` through the library Blade built, plain and with `OKKAMA_EXT_CHECK=1` |
 
-The blocked job was run locally instead; see [docs/verification.md](docs/verification.md).
+With no candidate and no SDK on crates.io the native job fails with `BLOCKED` instead of
+skipping. `tests/cancel-race.ok` is not run in CI (see the known issue above).
 
 ## License
 

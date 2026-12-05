@@ -1,5 +1,57 @@
 # Verification record
 
+## SDK 0.7.4 candidate, host Okkama 0.7.3 (2026-12-05)
+
+ABI validation #2 (Okkama-lang/okkama#1283): the package on the Rust SDK of the 0.7.4 candidate,
+packed the way a release packs it, with released Okkama/Blade 0.7.3 as the host.
+
+| | |
+|---|---|
+| SDK | Okkama `release/074` at 9b0bcf240c627178a4bf8d73dddc51ddbcb3778c, packed by the packaging stage of its `tools/sdk/check.py` (`scripts/sdk-candidate.sh`) |
+| `okkama-ext-0.1.0.crate` | sha256 `9e49cb9811a5aaa7b0c90f9327e1a89a329f5f5eee8a140f9456833c62abdd5e` |
+| `okkama-ext-abi-0.1.0.crate` | sha256 `a5fb8bc8f2e295e4bb9d3f6795da7155efbf4d2ed528c8ee33ecd0e2b0fd3695` |
+| `okkama-ext-macros-0.1.0.crate` | sha256 `e65445c9c1783f88dd60447ab2a0a6ded6cd943ba7e922a129d6b41ec8262970` |
+| Host | Okkama/Blade 0.7.3 release archives, checked against their `.sha256` (Linux x86_64 `e93a96fc…`, macOS arm64 `4a59e1f3…`) |
+| Rust | 1.97.1 |
+| Client | tonic 0.14.9 |
+
+What the SDK changes are used for:
+
+- **Cancellation watcher (#1289).** `unary`, `open` and `next` race the call against
+  `cancel.wait()` with `block_on` instead of polling `cancel.requested()` every 10 ms. Measured on
+  macOS arm64: a 100 ms `Within` around a 10 s unary call, and around a `next()` with no message
+  coming, returns after 102–107 ms (10 runs each); the server counts the call cancelled.
+- **`Taken<T>` (#1290).** `next` returns `Taken<Option<Reply>>`; a result the host discards goes
+  back to the front of the stream's queue. With `Within` limits of 1 to 3 ms directly around the
+  native `next` and a tick every millisecond, every tick arrived once, in order: 20 runs of the
+  Okkama test plus 18 streams of 300 in a probe, with 24–49 give-backs per stream.
+- **`#[state(bytes = held)]` (#1301)** on `Reply`: the message, status details and metadata.
+- Macros by full path, no `okk_*` re-export: no change needed.
+
+Found (reported to Okkama for milestone #36, not fixed here):
+
+- With `Within` around the Okkama wrapper `GrpcStream.next()` instead of the native call, ticks
+  are lost although the native layer gives them back: a thin one-await wrapper without `seen`
+  lost about one tick per two streams of 300; with `seen` (kept for this reason) 6 of 12 000
+  ticks were lost while 2 470 limits passed. The cancelled wrapper frame finishes with the value
+  and `Within` discards it. A pure Okkama program shows the same thing without any extension: an
+  origin that waits 2 ms under a 1 ms limit finished its work in about 990 of 1 000 timeouts,
+  and each value was discarded. `tests/cancel-race.ok` reproduces the loss; it is not in CI.
+
+| Check | macOS arm64 | Linux x86_64 (CI) |
+|---|---|---|
+| `.crate` sha256 equal to check.py's for 9b0bcf240 | yes | see below |
+| Directory source: 89 crates.io packages checked against `native/Cargo.lock`, 3 packed | pass | |
+| `cargo build --release --locked --offline` of `native/` with an empty `CARGO_HOME`, lock unchanged | pass | |
+| `env -i`, empty `HOME` and `CARGO_HOME`: `blade new`, `blade sync`, `okkama check`, `blade build` (`--locked`), `blade run` of both README examples, output equal to `tests/readme/*.out`, `blade run --no-native` refused (exit 1, native symbol not registered); nothing downloaded into `CARGO_HOME` | pass | |
+| `okkama ext declare` of the library Blade built | matches `src/native.ok` (22 functions, 3 native objects) | |
+| `tests/live.ok` through that library, plain and `OKKAMA_EXT_CHECK=1` | 14/14, 14/14 | |
+| `tests/interop.ok` (grpcbin, amd64 under emulation), plain and `OKKAMA_EXT_CHECK=1` | 5/5, 5/5 | |
+| `okkama fmt --check`, `lint` (no errors or warnings), `check`; `src/grpc.ok` and `src/proto.ok` module tests | pass | |
+| core: unit tests (stream, channel), `--test live` 14/14, `--test interop` 2/2 | pass | |
+
+## 0.1.0 on SDK d79ec7cc4 and Okkama 0.7.2 (2026-12-04)
+
 What was run where, for 0.1.0 (2026-12-04). Hosted CI covers the Okkama modules and the Rust
 core on Linux x86_64; everything that needs the native library was run locally, because the
 Rust SDK is not published (Okkama-lang/okkama#1238).
@@ -10,7 +62,7 @@ server (`testserver/`, tonic, generated from `tests/proto/echo.proto`) with plai
 mutual-TLS listeners; grpcbin (grpc-go, `moul/grpcbin` pinned by digest in
 `scripts/grpcbin-up.sh`, linux/amd64 under Docker emulation on the Mac).
 
-## macOS arm64 (native)
+### macOS arm64 (native)
 
 | Check | Result |
 |---|---|
@@ -56,13 +108,13 @@ What the end-to-end tests establish, through the released toolchain and the nati
 Memory: an Okkama program reading 50 000 ticks of 4 KiB (205 MB) through one stream ran in
 0.9 s with a maximum resident set of 43 MB; reading 1 000 ticks took 42 MB.
 
-## Linux x86_64
+### Linux x86_64
 
 The core's unit, live and interop tests run natively in hosted CI (ubuntu-24.04). The native
 library, the Okkama end-to-end tests and Blade on Linux were **not run**: the CI job for them is
 blocked on the SDK, and they were not repeated under emulation for this package.
 
-## Not verified
+### Not verified
 
 - The native library and the Okkama end-to-end tests on Linux, Linux arm64 and macOS x86_64.
 - gRPC servers other than tonic 0.14 and grpcbin's grpc-go; proxies and load balancers.

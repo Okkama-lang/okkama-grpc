@@ -63,22 +63,25 @@ testserver/         independent tonic server generated from tests/proto/echo.pro
 ```
 
 `core` builds and tests on its own: unit tests, live tests against the test server started
-in-process, interop tests against grpcbin. That is all hosted CI can build while the SDK is
-unpublished (Okkama-lang/okkama#1238).
+in-process, interop tests against grpcbin. `native` needs the SDK; CI packs the SDK candidate
+(Okkama-lang/okkama#1238) and builds it through Cargo source replacement.
 
 ## Waiting, cancellation and cleanup
 
 Every call runs as a task on the adapter's own Tokio runtime (two worker threads for the
 process): Okkama's reactor is not shared with extensions. The `#[native(blocking)]` function
-that started it waits on a channel or condition variable in 10 ms slices and checks the host's
-cancellation flag (`cancel: &Cancel`, #1257) between slices. No thread that reads the flag
-outlives the call.
+that started it waits with `block_on` on the host's pool thread, racing the call against
+`cancel.wait()`, the SDK's future for the host's cancellation request (#1289). The SDK's one
+cancellation watcher thread wakes it within about 2 ms of the request, so a 100 ms `Within`
+returns after 102–107 ms (it was up to one 10 ms polling slice more with 0.7.3's poll-only
+`Cancel`). The registration ends when the wait returns; no thread outlives the call. Readers
+wait on a `tokio::sync::Notify` registered before each check, so no change is missed.
 
 | Operation | When the caller is cancelled (task, `Within`, `Before`) | Server side |
 |---|---|---|
 | unary | the task is aborted, which drops the HTTP/2 stream | RST_STREAM(CANCEL): the handler is dropped; the test server counts it. Outcome unknown. |
 | stream open | the same | the same |
-| `next()` | the wait ends; the stream stays usable | nothing; the stream goes on |
+| `next()` | the wait ends; the stream stays usable; a message it took comes again | nothing; the stream goes on |
 | `GrpcStream.cancel()`, stream out of scope | the reader task is aborted, queued messages dropped | RST_STREAM(CANCEL) |
 | deadline passed | the call or stream ends with DEADLINE_EXCEEDED | RST_STREAM(CANCEL); the server also had `grpc-timeout` |
 
@@ -97,12 +100,30 @@ releasing HTTP/2 flow-control capacity, and the server blocks once the stream wi
 produced ticks, and that number stayed constant while it did not read. A full read of 50 000
 ticks of 4 KiB (205 MB) ran with a maximum resident set of 43 MB, the same as for 1 000 ticks.
 
-`next(seen)` hands out the oldest queued message without removing it; it leaves the queue
-when the next call confirms it with `seen`, the sequence number of the last message the Okkama
-wrapper received. The host discards the result of a blocking call that was cancelled
-(docs/extensions.md, #1290), so a message handed out to a cancelled `next()` would otherwise be
-lost; with `seen` it is handed out again. The queue's bound counts unconfirmed messages. The
-same pattern as okkama-kafka; #1290 asks for SDK support so packages need not repeat it.
+A message can be taken by a `next()` and still not reach the program in two ways, and each has
+its own remedy:
+
+1. **The host discards the result.** A blocking call that is cancelled has its result dropped
+   by the host, also when the cancellation arrives just after the function returned. The native
+   `next` returns `Taken<Option<Reply>>` (#1290): when the result is not published, the SDK
+   calls the give-back with the message, which puts it back at the front of the queue, before
+   the cancelled future settles. Counted by `stream_returned`.
+2. **The result reached the wrapper frame but not its caller.** On Okkama 0.7.3 a message can be
+   published to a `GrpcStream.next()` frame whose caller is being cancelled; the frame may or
+   may not get to record it. So `next(seen)` also passes `seen`, the sequence number of the last
+   message the wrapper received: the message handed out last stays held, unconfirmed, until a
+   later call confirms it, and a `seen` older than it hands it out again. Counted by
+   `stream_repeated`. (This is the okkama-kafka pattern; `Taken` alone was meant to make it
+   unnecessary.)
+
+What neither can see: the frame did record the message and returned it, and `Within`, whose time
+had won, discards the returned value. That is a host matter, reported from this package
+(Okkama-lang/okkama#1283) with `tests/cancel-race.ok` as the reproduction: 6 ticks lost of 12 000
+with `Within` limits of 1 to 3 ms around each `next()`. The native layer alone, with `Within`
+directly around the native `next`, lost nothing (tests/live.ok checks it on every run).
+
+The queue's bound counts queued messages; the unconfirmed one is held besides them, so a stream
+holds at most `stream_buffer + 1` messages.
 
 A stream's end (status and trailers) is sticky: every later `next()` returns it again.
 
