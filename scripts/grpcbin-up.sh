@@ -3,10 +3,11 @@
 # implementation for interoperability checks) in Docker, pinned by digest:
 #   plaintext 127.0.0.1:59000, TLS (self-signed) 127.0.0.1:59001.
 # The image is linux/amd64 only; elsewhere Docker emulates it.
+# GRPCBIN_NAME names the container (default okkama-grpc-grpcbin);
 # scripts/grpcbin-down.sh removes it.
 set -euo pipefail
 IMAGE="moul/grpcbin@sha256:bd8f2ffdd02d0849fad2d1c754eff4402c867e7a3e0552b8992f4590f5687d20"
-NAME=okkama-grpc-grpcbin
+NAME="${GRPCBIN_NAME:-okkama-grpc-grpcbin}"
 if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
     echo "grpcbin is already running"
     exit 0
