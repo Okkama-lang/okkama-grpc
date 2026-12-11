@@ -41,6 +41,11 @@ hidden object Lab {
         await GrpcTarget("http://" + plain).channel();
     }
 
+    // Settings of the native channel to the plaintext listener.
+    settings() is %string:string {
+        ["target": "http://" + plain];
+    }
+
     async tuned(options is GrpcOptions) is GrpcChannel {
         await GrpcTarget("http://" + plain).tuned(options).channel();
     }
@@ -459,6 +464,89 @@ async test "Within ends a waiting next, and the next call loses nothing" {
     test.is(await stream.next(), Maybe<@byte>.none);
     stop.replace(true);
     test.ok(await ticks >= 3);
+}
+
+// The native next() awaited directly under Within limits of 1 to 3 ms, with
+// seen always confirming what arrived: what the host discards comes back
+// through the SDK's Taken alone.
+hidden object Pulled {
+    has stream is wire.Stream;
+    has clock is SystemClock;
+
+    Pulled(:stream, :clock);
+
+    // The tick indexes received, in order.
+    async read() is @int {
+        let found is @int = [];
+        let all = Atomic(found);
+        let seen = Atomic(0);
+        let round = Atomic(0);
+        loop {
+            round.replace(round.value() + 1);
+            let limit = Duration(seconds: rat(1 + round.value() % 3, 1000));
+            let index = try {
+                match await Within(
+                    origin: wire.next(stream, seen.value(), 1000),
+                    limit: limit,
+                    clock: clock
+                )
+                    .outcome() {
+                    case Maybe.some(reply): self.index(reply, seen);
+                    case Maybe.none: -2;
+                }
+            }
+            catch failure is TimedOut {
+                -2;
+            };
+            last if index == -1;
+            if index >= 0 {
+                all.replace(all.value() + [index]);
+            }
+        }
+        all.value();
+    }
+
+    // A tick's index, or -1 at the end; seen moves to the tick.
+    hidden index(reply is wire.Reply, seen is Atomic<int>) is int {
+        defer wire.release_reply(reply);
+        let numbers = wire.reply_numbers(reply);
+        if numbers[1] == 1 {
+            return -1;
+        }
+        seen.replace(numbers[0]);
+        ProtoMessage(wire.reply_message(reply)).int(1);
+    }
+}
+
+async test "the SDK's Taken gives back what the host discards from a cancelled native next" {
+    let lab = Lab();
+    let channel = await wire.channel(lab.settings());
+    defer wire.release_channel(channel);
+    let names is @string = [];
+    let values is @@byte = [];
+    let flags is @bool = [];
+    let returned = Atomic(0);
+    for 0..5 -> attempt {
+        last if returned.value() > 0;
+        let tag = lab.tag("taken-" + attempt.string());
+        let stream = await wire.open(
+            channel,
+            ECHO + "Count",
+            ProtoWriter().int(1, 300).int(2, 16).int(3, 1).string(6, tag).encoded(),
+            names,
+            values,
+            flags,
+            0
+        );
+        test.is(await Pulled(stream: stream, clock: SystemClock()).read(), (0..300).map() -> n {
+            n;
+        });
+        test.is(wire.stream_repeated(stream), 0);
+        returned.replace(returned.value() + wire.stream_returned(stream));
+        wire.release_stream(stream);
+    }
+    test.ok(returned.value() > 0);
+    test.ok(await lab.idle());
 }
 
 async test "a stream deadline ends it on both sides" {

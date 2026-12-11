@@ -2,7 +2,7 @@
 //! GRPCBIN_PLAIN (default 127.0.0.1:59000) says where it is; the tests fail,
 //! not skip, when it is not running. Messages follow grpcbin.proto.
 
-use grpc_core::{Call, Channel, ChannelOptions, Item, Outcome};
+use grpc_core::{Call, Channel, ChannelOptions, Item, Outcome, never};
 use prost::Message;
 use std::time::Duration;
 use tonic::Code;
@@ -44,10 +44,6 @@ fn channel() -> Channel {
     Channel::new(&ChannelOptions::new(format!("http://{address}"))).unwrap()
 }
 
-fn never() -> bool {
-    false
-}
-
 #[test]
 fn grpc_go_echoes_a_unary_message() {
     let request = DummyMessage {
@@ -60,7 +56,7 @@ fn grpc_go_echoes_a_unary_message() {
         f_bytes: vec![0, 255],
     };
     let call = Call::new("/grpcbin.GRPCBin/DummyUnary", request.encode_to_vec()).deadline(Duration::from_secs(10));
-    let reply = channel().unary(&call, &never).unwrap();
+    let reply = channel().unary(&call, never()).unwrap();
     assert_eq!(reply.status.code, 0, "{:?} (is grpcbin running? scripts/grpcbin-up.sh)", reply.status);
     assert_eq!(DummyMessage::decode(reply.message.unwrap()).unwrap(), request);
 }
@@ -72,11 +68,10 @@ fn grpc_go_streams_and_fails_with_its_status() {
         "/grpcbin.GRPCBin/DummyServerStream",
         DummyMessage { f_string: "x".into(), ..Default::default() }.encode_to_vec(),
     );
-    let stream = channel.open(&call, &never).unwrap();
-    let mut seen = 0;
-    let mut messages = 0;
+    let stream = channel.open(&call, never()).unwrap();
+    let (mut messages, mut seen) = (0, 0);
     loop {
-        match stream.next(seen, Duration::from_secs(10), &never).expect("an item within 10 s") {
+        match stream.take(seen, Duration::from_secs(10), never()).expect("an item within 10 s") {
             Item::Message { sequence, .. } => {
                 seen = sequence;
                 messages += 1;
@@ -92,7 +87,7 @@ fn grpc_go_streams_and_fails_with_its_status() {
         "/grpcbin.GRPCBin/SpecificError",
         SpecificErrorRequest { code: 5, reason: "because".into() }.encode_to_vec(),
     );
-    let reply = channel.unary(&failing, &never).unwrap();
+    let reply = channel.unary(&failing, never()).unwrap();
     assert_eq!((reply.status.code, reply.status.message.as_str()), (Code::NotFound as i32, "because"));
     assert_eq!(reply.status.outcome, Outcome::Answered);
 }

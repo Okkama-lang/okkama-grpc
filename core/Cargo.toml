@@ -3,6 +3,7 @@ name = "okkama-grpc-core"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "gRPC client adapter of okkama-grpc over tonic: channels, unary calls, bounded server streams, statuses; no Okkama SDK dependency"
 
@@ -11,7 +12,7 @@ name = "grpc_core"
 
 [dependencies]
 tonic = { version = "=0.14.9", default-features = false, features = ["channel", "tls-ring", "tls-native-roots"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync", "macros"] }
 bytes = "1"
 http = "1"
 

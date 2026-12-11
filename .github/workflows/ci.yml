@@ -3,8 +3,23 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, work/grpc-package]
+    branches: [main, "work/**"]
   workflow_dispatch:
+    inputs:
+      sdk_candidate:
+        description: >-
+          Okkama-lang/okkama commit (full SHA) whose SDK crates are packed on the runner
+          into a local Cargo source; give it together with sdk_crate_sha256, or leave both
+          empty for the pin OKKAMA_SDK_COMMIT/OKKAMA_SDK_SHA256 below
+        required: false
+        default: ""
+      sdk_crate_sha256:
+        description: >-
+          The sha256 of all three packed crates of that commit (what tools/sdk/check.py
+          printed for it): okkama-ext-abi, okkama-ext-macros and okkama-ext, each once, as
+          NAME-VERSION.crate=SHA256, comma separated; required with sdk_candidate
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -14,30 +29,98 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.2"
+  OKKAMA_VERSION: "0.7.5"
+  # sha256 of okkama-0.7.5-linux-x86_64.tar.gz as published on 2026-12-11
+  OKKAMA_SHA256: "d44abb29a4e203aed7ab078f70efc986df70e40f11c4f8bbcc3da88b273b5791"
+  # The next host: the job below switches to it once its release is published
+  # (and fails until its sha256 is pinned here). Okkama 0.7.5 is published and
+  # pinned, so it is the host and the native job also runs
+  # tests/cancel-race-plain.ok (the SDK's cancellation flag, #1257).
+  OKKAMA_NEXT_VERSION: "0.7.5"
+  OKKAMA_NEXT_SHA256: "d44abb29a4e203aed7ab078f70efc986df70e40f11c4f8bbcc3da88b273b5791"
   RUST_VERSION: "1.97"
+  # The Okkama Rust SDK (okkama-ext 0.1.0) is on crates.io; native/Cargo.lock
+  # pins its checksums and every cargo call is --locked. A full SHA here with
+  # the sha256 of its three crates (or the sdk_candidate and sdk_crate_sha256
+  # inputs) still packs an unreleased SDK of that Okkama commit instead and
+  # builds against it through Cargo source replacement; the commit and the
+  # three sha256 are one pin. Both empty (the default): crates.io.
+  OKKAMA_SDK_COMMIT: ""
+  OKKAMA_SDK_SHA256: ""
   CARGO_TERM_COLOR: never
-  OKKAMA_FILES: src/grpc.ok src/proto.ok src/native.ok tests/live.ok tests/interop.ok
+  OKKAMA_FILES: src/grpc.ok src/proto.ok src/native.ok tests/live.ok tests/interop.ok tests/cancel-race.ok
 
 jobs:
+  host:
+    name: Which Okkama host (the released one, or the next once published)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      sha256: ${{ steps.pick.outputs.sha256 }}
+      next: ${{ steps.pick.outputs.next }}
+    steps:
+      - id: pick
+        run: |
+          for value in "$OKKAMA_SHA256" "$OKKAMA_NEXT_SHA256"; do
+            if [ -n "$value" ] && ! printf '%s' "$value" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::a host sha256 must be 64 hex digits, got '$value'"
+              exit 1
+            fi
+          done
+          if [ -z "$OKKAMA_SHA256" ]; then
+            echo "::error::OKKAMA_SHA256 (the sha256 of okkama-$OKKAMA_VERSION-linux-x86_64.tar.gz) is not set"
+            exit 1
+          fi
+          # Published = the release's .sha256 asset is there (HTTP 200); 404 = not
+          # published; anything else (network, rate limit) fails rather than guess.
+          asset="https://github.com/Okkama-lang/okkama/releases/download/v$OKKAMA_NEXT_VERSION/okkama-$OKKAMA_NEXT_VERSION-linux-x86_64.tar.gz.sha256"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -L "$asset" || true)"
+          case "$code" in
+            200)
+              if [ -z "$OKKAMA_NEXT_SHA256" ]; then
+                echo "::error title=Okkama $OKKAMA_NEXT_VERSION is published::pin its okkama-$OKKAMA_NEXT_VERSION-linux-x86_64.tar.gz sha256 in OKKAMA_NEXT_SHA256 (from the release, checked); until then this CI does not choose a host"
+                exit 1
+              fi
+              version="$OKKAMA_NEXT_VERSION"; sha256="$OKKAMA_NEXT_SHA256"; next=1 ;;
+            404)
+              if [ -n "$OKKAMA_NEXT_SHA256" ]; then
+                echo "::error::OKKAMA_NEXT_SHA256 is set, but Okkama $OKKAMA_NEXT_VERSION is not published"
+                exit 1
+              fi
+              echo "::notice::Okkama $OKKAMA_NEXT_VERSION is not published (only a candidate); host: released $OKKAMA_VERSION"
+              version="$OKKAMA_VERSION"; sha256="$OKKAMA_SHA256"; next=0 ;;
+            *)
+              echo "::error::cannot tell whether Okkama $OKKAMA_NEXT_VERSION is published: HTTP '$code' for $asset"
+              exit 1 ;;
+          esac
+          echo "host: Okkama $version, sha256 $sha256"
+          {
+            echo "version=$version"
+            echo "sha256=$sha256"
+            echo "next=$next"
+          } >> "$GITHUB_OUTPUT"
+
   okkama:
-    name: Okkama modules (released 0.7.2)
+    name: Okkama modules (released ${{ needs.host.outputs.version }})
+    needs: host
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      OKKAMA_HOST_VERSION: ${{ needs.host.outputs.version }}
+      OKKAMA_HOST_SHA256: ${{ needs.host.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install released Okkama/Blade (sha256 checked)
+      - name: Install released Okkama/Blade (sha256 pinned)
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_HOST_VERSION" "$OKKAMA_HOST_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
         run: okkama fmt --check $OKKAMA_FILES
-      - name: Lint (warnings fail)
+      - name: Lint (errors and warnings fail; style notes are shown)
         run: |
-          for file in $OKKAMA_FILES; do
-            out="$(okkama lint "$file" 2>&1)"
-            if [ -n "$out" ]; then echo "$out"; exit 1; fi
-          done
+          okkama lint $OKKAMA_FILES 2>&1 | tee "$RUNNER_TEMP/lint.txt"
+          if grep -E ': (error|warning)' "$RUNNER_TEMP/lint.txt"; then exit 1; fi
       - name: Check
         run: for file in $OKKAMA_FILES; do okkama check "$file"; done
       - name: Module tests (protobuf codec, wrapper)
@@ -62,7 +145,7 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: rustfmt
         run: rustfmt --check --edition 2024 core/src/*.rs core/tests/*.rs native/src/lib.rs testserver/src/*.rs testserver/build.rs
-      - name: clippy (core and test server; native needs the SDK)
+      - name: clippy (core and test server; native in the native job)
         run: |
           cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
           cargo clippy --locked --all-targets --manifest-path testserver/Cargo.toml -- -D warnings
@@ -80,40 +163,175 @@ jobs:
         if: failure()
         run: docker logs --tail 80 okkama-grpc-grpcbin || true
 
+  sdk:
+    name: Where the Rust SDK comes from
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      candidate: ${{ steps.pick.outputs.candidate }}
+      sha256: ${{ steps.pick.outputs.sha256 }}
+      published: ${{ steps.pick.outputs.published }}
+      label: ${{ steps.pick.outputs.label }}
+    steps:
+      - id: pick
+        env:
+          INPUT: ${{ inputs.sdk_candidate }}
+          INPUT_SHA256: ${{ inputs.sdk_crate_sha256 }}
+        run: |
+          # The commit and the sha256 of its three crates travel together: from
+          # the inputs (both given) or from the pin (both set). Anything else
+          # would pack a commit with fewer than three crates checked.
+          if [ -n "$INPUT" ] || [ -n "$INPUT_SHA256" ]; then
+            if [ -z "$INPUT" ] || [ -z "$INPUT_SHA256" ]; then
+              echo "::error::sdk_candidate and sdk_crate_sha256 go together: give the commit and the sha256 of its three crates, or neither"
+              exit 1
+            fi
+            candidate="$INPUT"; sha256="$INPUT_SHA256"; origin="inputs sdk_candidate/sdk_crate_sha256"
+          else
+            candidate="$OKKAMA_SDK_COMMIT"; sha256="$OKKAMA_SDK_SHA256"; origin="OKKAMA_SDK_COMMIT/OKKAMA_SDK_SHA256"
+            if [ -z "$candidate" ] && [ -n "$sha256" ]; then
+              echo "::error::OKKAMA_SDK_SHA256 is set without OKKAMA_SDK_COMMIT: the pin is the commit and its sha256 together"
+              exit 1
+            fi
+          fi
+          published=0
+          if [ -n "$candidate" ]; then
+            if ! printf '%s' "$candidate" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error::the SDK candidate must be a full 40-character commit SHA, got '$candidate'"
+              exit 1
+            fi
+            # Exactly the three SDK crates, each once, each with a 64-hex sha256.
+            names=""
+            for word in $(printf '%s' "$sha256" | tr ',' ' '); do
+              if ! printf '%s' "$word" | grep -Eq '^okkama-ext(-abi|-macros)?-[0-9]+[.][0-9]+[.][0-9]+[.]crate=[0-9a-f]{64}$'; then
+                echo "::error::$origin: '$word' is not okkama-ext[-abi|-macros]-VERSION.crate=SHA256"
+                exit 1
+              fi
+              names="$names $(printf '%s' "${word%%=*}" | sed -E 's/-[0-9]+[.][0-9]+[.][0-9]+[.]crate$//')"
+            done
+            if [ "$(printf '%s\n' $names | LC_ALL=C sort | tr '\n' ' ')" != "okkama-ext okkama-ext-abi okkama-ext-macros " ]; then
+              echo "::error::$origin: the sha256 must name okkama-ext-abi, okkama-ext-macros and okkama-ext once each, got:$names"
+              exit 1
+            fi
+            label="SDK candidate ${candidate:0:12}, packed locally"
+          elif curl -fsS https://index.crates.io/ok/ka/okkama-ext 2>/dev/null | grep -q '"vers":"0.1.0"'; then
+            published=1
+            label="SDK 0.1.0 from crates.io"
+          else
+            label="SDK not available"
+          fi
+          echo "$label"
+          {
+            echo "candidate=$candidate"
+            echo "sha256=$sha256"
+            echo "published=$published"
+            echo "label=$label"
+          } >> "$GITHUB_OUTPUT"
+
   native-and-smoke:
-    name: Native library, Okkama end to end, Blade smoke (needs the SDK)
+    name: Native library, Okkama end to end, Blade smoke, linux x86_64, Okkama ${{ needs.host.outputs.version }} (${{ needs.sdk.outputs.label }})
+    needs: [host, sdk]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      # How Cargo reaches the unpublished okkama-ext (Okkama-lang/okkama#1238,
-      # with #1257): "git=URL,rev=REV" once it is in a public repository. Unset today.
-      OKKAMA_EXT_PATCH: ${{ vars.OKKAMA_EXT_PATCH }}
+      SDK_CANDIDATE: ${{ needs.sdk.outputs.candidate }}
+      SDK_CRATE_SHA256: ${{ needs.sdk.outputs.sha256 }}
+      OKKAMA_SDK_PUBLISHED: ${{ needs.sdk.outputs.published }}
+      OKKAMA_HOST_VERSION: ${{ needs.host.outputs.version }}
+      OKKAMA_HOST_SHA256: ${{ needs.host.outputs.sha256 }}
+      OKKAMA_HOST_NEXT: ${{ needs.host.outputs.next }}
     steps:
       - uses: actions/checkout@v4
       - name: SDK availability
         run: |
-          if [ -z "$OKKAMA_EXT_PATCH" ]; then
-            echo "::error title=BLOCKED: SDK not public::okkama-ext 0.1.0 is neither on crates.io nor in a public repository (Okkama-lang/okkama#1238). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
+          if [ -z "$SDK_CANDIDATE" ] && [ "$OKKAMA_SDK_PUBLISHED" != "1" ]; then
+            echo "::error title=BLOCKED: SDK not available::okkama-ext 0.1.0 is not on crates.io (Okkama-lang/okkama#1238) and no SDK candidate commit is set (OKKAMA_SDK_COMMIT or the sdk_candidate input). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
             exit 1
           fi
-      - name: Install released Okkama/Blade (sha256 checked)
+      - name: Native x86_64 runner, no emulation
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          uname -sm
+          test "$(uname -m)" = x86_64
+      - name: Install released Okkama/Blade (sha256 pinned)
+        run: |
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_HOST_VERSION" "$OKKAMA_HOST_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Rust toolchain
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
           rustup default "$RUST_VERSION"
-      - name: Start the test server and grpcbin
-        run: scripts/testserver-up.sh && scripts/grpcbin-up.sh
-      - name: README examples through blade sync/build/run in an independent project
+          rustc --version --verbose
+          cargo --version
+      - name: SDK candidate sources (Okkama-lang/okkama, sparse checkout at the pinned commit)
+        if: env.SDK_CANDIDATE != ''
+        uses: actions/checkout@v4
+        with:
+          repository: Okkama-lang/okkama
+          ref: ${{ env.SDK_CANDIDATE }}
+          path: .sdk-candidate-source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /okkama-rs/
+            /tools/sdk/
+      - name: Pack the SDK candidate (Okkama's tools/sdk/check.py packaging) into a local Cargo source
+        if: env.SDK_CANDIDATE != ''
+        run: |
+          test "$(git -C .sdk-candidate-source rev-parse HEAD)" = "$SDK_CANDIDATE"
+          # With expected sha256 values, a packed crate with another sha256 fails the job.
+          scripts/sdk-candidate.sh .sdk-candidate-source "$RUNNER_TEMP/sdk" $SDK_CRATE_SHA256
+          rm -rf .sdk-candidate-source
+          echo "OKKAMA_SDK_CANDIDATE=$RUNNER_TEMP/sdk" >> "$GITHUB_ENV"
+      - name: clippy of the native glue against the SDK (empty CARGO_HOME, lock unchanged)
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/cargo-home-clippy"
+          mkdir -p "$CARGO_HOME"
+          if [ -n "${OKKAMA_SDK_CANDIDATE:-}" ]; then cp "$OKKAMA_SDK_CANDIDATE/config.toml" "$CARGO_HOME/config.toml"; fi
+          cargo clippy --locked --all-targets --manifest-path native/Cargo.toml -- -D warnings
+          git diff --exit-code native/Cargo.lock
+      - name: Start the test server and grpcbin (grpc-go)
+        run: scripts/test-certs.sh && scripts/testserver-up.sh && scripts/grpcbin-up.sh
+      - name: README examples through blade sync/build/run in an independent project (empty HOME and CARGO_HOME)
         run: |
           scripts/readme-examples.sh
           for example in quickstart statuses; do
-            SMOKE_DIR="$RUNNER_TEMP/smoke-$example" scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
+            mkdir -p "$RUNNER_TEMP/home-$example/cargo"
+            env -i PATH="$PATH" HOME="$RUNNER_TEMP/home-$example" CARGO_HOME="$RUNNER_TEMP/home-$example/cargo" \
+              RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" RUSTUP_TOOLCHAIN="$RUST_VERSION" \
+              OKKAMA_SDK_CANDIDATE="${OKKAMA_SDK_CANDIDATE:-}" OKKAMA_SDK_PUBLISHED="$OKKAMA_SDK_PUBLISHED" \
+              SMOKE_DIR="$RUNNER_TEMP/smoke-$example" \
+              scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
           done
+      - name: The library Blade built
+        run: |
+          library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
+          file "$library"
+          # The exports match src/native.ok (formatted, without its comments).
+          okkama ext declare "$library" > "$RUNNER_TEMP/declared.ok"
+          okkama fmt "$RUNNER_TEMP/declared.ok" > "$RUNNER_TEMP/declared-fmt.ok"
+          strip() { grep -v -E '^[[:space:]]*(//|$)' "$1"; }
+          diff -u <(strip src/native.ok) <(strip "$RUNNER_TEMP/declared-fmt.ok")
       - name: Okkama end-to-end tests through the native library
         run: |
-          library="$(ls "$RUNNER_TEMP"/smoke-quickstart/app/target/native/grpc/extension.* | head -1)"
+          library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
           okkama run -t --ext "$library" tests/live.ok
           okkama run -t --ext "$library" tests/interop.ok
+          okkama run -t --ext "$library" tests/cancel-race.ok
+      - name: The same with the host's ABI checks (OKKAMA_EXT_CHECK=1)
+        run: |
+          library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
+          OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/live.ok
+          OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/interop.ok
+          OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/cancel-race.ok
+      - name: Plain catch under Within loses no message (tests/cancel-race-plain.ok, Okkama 0.7.4 on)
+        if: env.OKKAMA_HOST_NEXT == '1'
+        run: |
+          library="$RUNNER_TEMP/smoke-quickstart/app/target/native/grpc/extension.so"
+          okkama run -t --ext "$library" tests/cancel-race-plain.ok
+          OKKAMA_EXT_CHECK=1 okkama run -t --ext "$library" tests/cancel-race-plain.ok
+      - name: Server logs on failure
+        if: failure()
+        run: |
+          tail -n 80 .test/testserver.log || true
+          docker logs --tail 80 okkama-grpc-grpcbin || true
