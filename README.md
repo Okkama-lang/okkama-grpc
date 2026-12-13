@@ -64,7 +64,7 @@ with TLS on `localhost:50062` and mutual TLS on `localhost:50063`.
 `scripts/testserver-down.sh` stops it.
 
 <!-- example: quickstart -->
-```okkama
+```typescript
 module app;
 
 import "pkg/grpc/src/grpc" take GrpcTarget, GrpcCall;
@@ -111,7 +111,7 @@ served by okkama-grpc-testserver
 ### Statuses, details and deadlines
 
 <!-- example: statuses -->
-```okkama
+```typescript
 module app;
 
 import "pkg/grpc/src/grpc" take GrpcTarget, GrpcCall, GrpcError, GrpcCode, GrpcOutcome;
@@ -175,7 +175,7 @@ deadline exceeded, outcome unknown
 
 ### TLS
 
-```okkama,ignore
+```typescript
 // Verified against the PEM roots in ca.pem; https:// with GrpcTls() uses the system's roots.
 let secure = await GrpcTarget("https://localhost:50062", GrpcTls(".test/certs/ca.pem")).channel();
 // Mutual TLS: a client certificate chain and key (PEM files).
@@ -220,7 +220,7 @@ let call = GrpcCall(method, message).concealed("authorization", SecretBytes("Bea
   That pattern stays correct on 0.7.4 (the `catch` is then reached only when `next()` was
   stopped), so code that must run on both hosts can keep it.
 
-  ```okkama,ignore
+  ```typescript
   let origin = stream.next();
   let tick = try {
       await Within(origin: origin, limit: limit, clock: clock).outcome();
